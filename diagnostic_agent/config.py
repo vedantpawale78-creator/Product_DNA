@@ -26,6 +26,8 @@ if not SUPABASE_URL or not SUPABASE_KEY:
 DEVICE_NICKNAME: str = os.getenv("DEVICE_NICKNAME", "My Laptop")
 GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
+JEV_API_KEY: str = os.getenv("JEV_API_KEY", "")
+JEV_MODEL: str = os.getenv("JEV_MODEL", "")
 API_SERVER_HOST: str = os.getenv("API_SERVER_HOST", "127.0.0.1")
 API_SERVER_PORT: int = int(os.getenv("API_SERVER_PORT", "8787"))
 

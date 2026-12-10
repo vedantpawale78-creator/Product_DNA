@@ -43,6 +43,7 @@ from tamper import (
 from trust_score import calculate_trust_score
 from rul import estimate_rul, estimate_health_score
 from ai_analysis import AnalysisContext, analyse
+from jev_client import analyse_with_jev
 from supabase_client import get_client
 from config import DEVICE_NICKNAME
 
@@ -295,6 +296,16 @@ def run_diagnostic_scan(
         health_score=health_score,
     )
     analysis = analyse(analysis_ctx)
+    jev_result = analyse_with_jev(
+        flags=flags,
+        tamper_events=tamper_events_this_scan,
+        lifecycle_events=lifecycle_events,
+        consistency=analysis.get("consistency_analysis"),
+        trust_score=score,
+        health_score=health_score,
+    )
+    if jev_result is not None:
+        analysis["jev"] = jev_result
     analysis["rul_factors"] = rul_factors
     analysis["component_verification"] = component_results
 
