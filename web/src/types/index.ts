@@ -376,10 +376,18 @@ export interface ConsistencyAnalysis {
   unexplained_components?: string[];
 }
 
+export interface PlainSummary {
+  badge: 'verified_original' | 'authorized_upgrade' | 'needs_inspection' | string;
+  summary: string;
+  sentences?: string[];
+  source?: string;
+}
+
 export interface AnalysisResult {
   health_status?: string;
   health_score?: number;
   summary?: string;
+  plain_summary?: PlainSummary;
   maintenance_recommendations?: string[];
   suspicious_patterns?: string[];
   consistency_analysis?: ConsistencyAnalysis;
@@ -393,6 +401,71 @@ export interface AnalysisResult {
   };
   generated_at?: string;
   engine?: string;
+}
+
+export interface NemotronCapabilities {
+  nemotron_enabled: boolean;
+  features: {
+    document_extraction: boolean;
+    photo_check: boolean;
+    plain_summary: boolean;
+    triage: boolean;
+    resale_summary: boolean;
+  };
+}
+
+export interface ExtractedDocumentFields {
+  component: string | null;
+  action: LifecycleEventType | string;
+  part_description: string;
+  part_serial_or_model: string;
+  service_date: string;
+  service_center_name: string;
+  confidence: number;
+  notes: string;
+}
+
+export interface TriageResult {
+  summary: string;
+  likely_causes: string[];
+  next_inspection_steps: string[];
+  draft_ticket: {
+    title: string;
+    description: string;
+    priority: 'low' | 'medium' | 'high' | 'critical' | string;
+  };
+  source?: string;
+}
+
+export interface ResaleSummaryResponse {
+  ok: boolean;
+  facts: {
+    brand: string;
+    model_name: string;
+    manufacturer_name: string;
+    manufacturing_date?: string | null;
+    verification_status: string;
+    lifecycle_stage: string;
+    trust_score: number | null;
+    health_score: number | null;
+    rul_months: number | null;
+    verified_upgrades: Array<{
+      title?: string | null;
+      component?: string | null;
+      new_value?: string | null;
+      verified_at?: string | null;
+    }>;
+    tamper_history: {
+      total: number;
+      verified_change: number;
+      verified_no_change: number;
+      unverified: number;
+    };
+    plain_summary?: PlainSummary | null;
+  };
+  listing_description: string;
+  disposition: 'repair' | 'reuse' | 'resell' | 'recycle' | string;
+  source?: string;
 }
 
 export interface TrustScore {

@@ -1,5 +1,5 @@
 // src/components/ManufacturerDashboard.tsx
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Factory,
   Cpu,
@@ -7,15 +7,28 @@ import {
   AlertCircle,
   QrCode,
   ExternalLink,
+  AlertTriangle,
+  Copy,
+  Check,
+  Stethoscope,
 } from 'lucide-react';
 import { supabase, AGENT_API_URL, verificationStatusMeta, getErrorMessage } from '../lib/supabase';
-import type { Device, HardwareSnapshot, RegistrationRequest, UserProfile } from '../types';
+import type {
+  Device,
+  HardwareSnapshot,
+  RegistrationRequest,
+  Scan,
+  TriageResult,
+  UserProfile,
+} from '../types';
 import { QrCodeCard } from './QrCodeCard';
 
 interface Props {
   profile: UserProfile;
   devices: Device[];
   requests: RegistrationRequest[];
+  accessToken?: string | null;
+  nemotronEnabled?: boolean;
   onRefresh: () => Promise<void>;
   onSelectDevice: (deviceId: string) => void;
   onOpenPublicPassport: (deviceId: string) => void;
@@ -25,6 +38,8 @@ export function ManufacturerDashboard({
   profile,
   devices,
   requests,
+  accessToken = null,
+  nemotronEnabled = false,
   onRefresh,
   onSelectDevice,
   onOpenPublicPassport,
@@ -57,6 +72,69 @@ export function ManufacturerDashboard({
   const [submitting, setSubmitting] = useState(false);
   const [createdResult, setCreatedResult] = useState<{ deviceId: string } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [flaggedScans, setFlaggedScans] = useState<Scan[]>([]);
+  const [triageBusyId, setTriageBusyId] = useState<string | null>(null);
+  const [triageByScan, setTriageByScan] = useState<Record<string, TriageResult>>({});
+  const [copiedTicketScanId, setCopiedTicketScanId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!nemotronEnabled || devices.length === 0) {
+      return;
+    }
+    let active = true;
+    const deviceIds = devices.map((d) => d.device_id);
+    supabase
+      .from('scans')
+      .select('*')
+      .in('device_id', deviceIds)
+      .order('created_at', { ascending: false })
+      .limit(30)
+      .then(({ data }) => {
+        if (!active) return;
+        const rows = (data || []) as Scan[];
+        setFlaggedScans(rows.filter((s) => Array.isArray(s.flags) && s.flags.length > 0));
+      });
+    return () => {
+      active = false;
+    };
+  }, [nemotronEnabled, devices]);
+
+  const visibleFlaggedScans = nemotronEnabled && devices.length > 0 ? flaggedScans : [];
+
+  const handleTriageScan = async (scanId: string) => {
+    setTriageBusyId(scanId);
+    setFeedback(null);
+    try {
+      const res = await fetch(`${AGENT_API_URL}/triage/${encodeURIComponent(scanId)}`, {
+        method: 'POST',
+        headers: {
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        signal: AbortSignal.timeout(25000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.triage) {
+        throw new Error(data.error || 'Triage failed.');
+      }
+      setTriageByScan((prev) => ({ ...prev, [scanId]: data.triage as TriageResult }));
+    } catch (err: unknown) {
+      setFeedback({ type: 'err', text: getErrorMessage(err, 'Unable to triage flagged scan.') });
+    } finally {
+      setTriageBusyId(null);
+    }
+  };
+
+  const handleCopyTicket = async (scanId: string, triage: TriageResult) => {
+    const draft = triage.draft_ticket;
+    const text = `[${draft.priority.toUpperCase()}] ${draft.title}\n\n${draft.description}`;
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedTicketScanId(scanId);
+      setTimeout(() => setCopiedTicketScanId(null), 2000);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
 
   const handleAutofillFromAgent = async () => {
     setAutofilling(true);
@@ -409,6 +487,95 @@ export function ManufacturerDashboard({
           )}
         </div>
       </div>
+
+      {/* Feature 4: Flagged Scans Advisory Triage */}
+      {nemotronEnabled && (
+        <div className="card card-full">
+          <div className="section-header">
+            <span className="section-icon"><AlertTriangle size={16} /></span>
+            <span>Flagged Scans — Advisory Triage ({visibleFlaggedScans.length})</span>
+          </div>
+          {visibleFlaggedScans.length === 0 ? (
+            <p className="text-muted-sm">No flagged scans found across registered devices.</p>
+          ) : (
+            <div className="timeline-list">
+              {visibleFlaggedScans.map((scan) => {
+                const dev = devices.find((d) => d.device_id === scan.device_id);
+                const triage = triageByScan[scan.id];
+                const isBusy = triageBusyId === scan.id;
+                return (
+                  <div key={scan.id} className="timeline-item">
+                    <div className="timeline-top">
+                      <strong>
+                        {dev ? `${dev.brand || ''} ${dev.model_name || dev.nickname}`.trim() : scan.device_id}
+                      </strong>
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <span className="badge badge-warning">{scan.flags.length} Flag(s)</span>
+                        <button
+                          type="button"
+                          className="btn-secondary"
+                          disabled={isBusy}
+                          onClick={() => void handleTriageScan(scan.id)}
+                        >
+                          <Stethoscope size={13} />
+                          <span>{isBusy ? 'Triaging…' : 'Triage'}</span>
+                        </button>
+                      </div>
+                    </div>
+                    <div className="timeline-meta">
+                      <span>Scan: {scan.scan_type || 'verification'}</span>
+                      <span>· {new Date(scan.created_at).toLocaleString()}</span>
+                    </div>
+
+                    {triage && (
+                      <div className="triage-result-box">
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 13 }}>{triage.summary}</strong>
+                          <span className="badge badge-info">Priority: {triage.draft_ticket.priority}</span>
+                        </div>
+                        {triage.likely_causes.length > 0 && (
+                          <div>
+                            <div className="sub-section-label">Likely Causes</div>
+                            <ul className="recs-list">
+                              {triage.likely_causes.map((c, idx) => (
+                                <li key={idx} className="text-muted-sm">• {c}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        {triage.next_inspection_steps.length > 0 && (
+                          <div>
+                            <div className="sub-section-label">Next Inspection Steps</div>
+                            <ul className="recs-list">
+                              {triage.next_inspection_steps.map((step, idx) => (
+                                <li key={idx} className="text-muted-sm">• {step}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                        <div className="timeline-item" style={{ marginTop: 4 }}>
+                          <div className="timeline-top">
+                            <strong>Draft Ticket: {triage.draft_ticket.title}</strong>
+                            <button
+                              type="button"
+                              className="btn-secondary"
+                              onClick={() => void handleCopyTicket(scan.id, triage)}
+                            >
+                              {copiedTicketScanId === scan.id ? <Check size={12} /> : <Copy size={12} />}
+                              <span>{copiedTicketScanId === scan.id ? 'Copied' : 'Copy Ticket Draft'}</span>
+                            </button>
+                          </div>
+                          <p className="timeline-desc">{triage.draft_ticket.description}</p>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

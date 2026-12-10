@@ -32,19 +32,42 @@ function getHealthLabel(health: string | undefined): string {
   return map[health ?? ''] ?? 'Unknown';
 }
 
+function plainBadgeMeta(badge?: string): { label: string; cls: string } {
+  switch (badge) {
+    case 'verified_original':
+      return { label: 'Verified Original', cls: 'badge-success' };
+    case 'authorized_upgrade':
+      return { label: 'Authorized Upgrade', cls: 'badge-info' };
+    default:
+      return { label: 'Needs Inspection', cls: 'badge-warning' };
+  }
+}
+
 export function TrustScore({ trustScore }: Props) {
-  const score    = trustScore.score ?? 0;
-  const cls      = getScoreClass(score);
+  const score = trustScore.score ?? 0;
+  const cls = getScoreClass(score);
   const analysis = trustScore.analysis ?? {};
-  const health   = analysis.health_status;
+  const health = analysis.health_status;
+  const plain = analysis.plain_summary;
+  const badgeInfo = plainBadgeMeta(plain?.badge);
 
   // Arc gauge
-  const radius      = 54;
+  const radius = 54;
   const circumference = 2 * Math.PI * radius;
-  const dashOffset  = circumference - (score / 100) * circumference;
+  const dashOffset = circumference - (score / 100) * circumference;
 
   return (
     <div className="card trust-card">
+      {plain && (
+        <div className="plain-verdict-box">
+          <div className="plain-verdict-top">
+            <span className="section-label">Buyer Verdict</span>
+            <span className={`badge ${badgeInfo.cls}`}>{badgeInfo.label}</span>
+          </div>
+          <p className="plain-verdict-text">{plain.summary}</p>
+        </div>
+      )}
+
       <div className="trust-header">
         <div className={`score-icon ${cls}`}>
           <ScoreIcon score={score} />
@@ -86,11 +109,11 @@ export function TrustScore({ trustScore }: Props) {
         <p className="trust-summary">{analysis.summary}</p>
       )}
 
-      {/* Why this score? */}
+      {/* Why this score? (collapsed beneath plain summary) */}
       {Array.isArray(trustScore.breakdown) && trustScore.breakdown.length > 0 && (
-        <div className="breakdown-section">
-          <div className="breakdown-title">Why this score?</div>
-          <div className="breakdown-list">
+        <details className="breakdown-collapsible">
+          <summary>Why this score? ({trustScore.breakdown.length} factor{trustScore.breakdown.length === 1 ? '' : 's'})</summary>
+          <div className="breakdown-list" style={{ marginTop: 10 }}>
             {trustScore.breakdown.map((item, i) => (
               <div key={i} className="breakdown-item">
                 <span className="breakdown-factor">{item.factor}</span>
@@ -101,7 +124,7 @@ export function TrustScore({ trustScore }: Props) {
               </div>
             ))}
           </div>
-        </div>
+        </details>
       )}
 
       {/* RUL */}

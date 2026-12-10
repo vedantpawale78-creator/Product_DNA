@@ -1,5 +1,5 @@
 // src/components/LifecyclePanel.tsx
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   History,
   Wrench,
@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   KeyRound,
   MapPin,
+  Upload,
 } from 'lucide-react';
 import {
   supabase,
@@ -28,6 +29,7 @@ import {
 } from '../lib/supabase';
 import type {
   Device,
+  ExtractedDocumentFields,
   LifecycleEvent,
   LifecycleEventType,
   OwnershipTransfer,
@@ -40,6 +42,7 @@ interface Props {
   pendingTransfer: OwnershipTransfer | null;
   profile: UserProfile | null;
   accessToken: string | null;
+  nemotronEnabled?: boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -61,6 +64,7 @@ export function LifecyclePanel({
   pendingTransfer,
   profile,
   accessToken,
+  nemotronEnabled = false,
   onRefresh,
 }: Props) {
   const role = profile?.role ?? null;
@@ -85,8 +89,71 @@ export function LifecyclePanel({
   const [targetEmail, setTargetEmail] = useState('');
   const [transferNotes, setTransferNotes] = useState('');
   const [transferBusy, setTransferBusy] = useState(false);
+  const [extractingDoc, setExtractingDoc] = useState(false);
+  const receiptInputRef = useRef<HTMLInputElement | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  const handleReceiptUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    setExtractingDoc(true);
+    setFeedback(null);
+    try {
+      const formData = new FormData();
+      formData.append('file', file);
+      const res = await fetch(`${AGENT_API_URL}/lifecycle/extract-document`, {
+        method: 'POST',
+        headers: {
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: formData,
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok || !data.valid || !data.fields) {
+        throw new Error(data.error || 'Could not extract valid receipt fields from image.');
+      }
+
+      const f = data.fields as ExtractedDocumentFields;
+      if (['repair', 'hardware_upgrade', 'component_replacement', 'refurbishment', 'recycling'].includes(f.action)) {
+        setEventType(f.action as LifecycleEventType);
+      }
+      if (f.component) {
+        setPartChanged('yes');
+        setComponent(f.component);
+      } else {
+        setPartChanged('no');
+      }
+      if (f.service_center_name) setCenterName(f.service_center_name);
+      if (f.part_description) {
+        setTitle(f.part_description);
+        setNewValue(f.part_serial_or_model || f.part_description);
+      } else if (f.component) {
+        setTitle(`${f.action.replace(/_/g, ' ')} (${f.component.toUpperCase()})`);
+        if (f.part_serial_or_model) setNewValue(f.part_serial_or_model);
+      }
+      const noteParts = [
+        f.service_date ? `Service date: ${f.service_date}` : '',
+        f.notes || '',
+      ].filter(Boolean);
+      if (noteParts.length > 0) setDescription(noteParts.join(' · '));
+
+      setFeedback({
+        type: 'ok',
+        text: `Receipt fields pre-filled (confidence ${Math.round(f.confidence * 100)}%). Review all fields and confirm before saving.`,
+      });
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'err',
+        text: getErrorMessage(err, 'Receipt extraction failed.'),
+      });
+    } finally {
+      setExtractingDoc(false);
+    }
+  };
 
   const isServiceAction = ['hardware_upgrade', 'repair', 'component_replacement'].includes(eventType);
 
@@ -532,6 +599,35 @@ export function LifecyclePanel({
                   Signed in as current owner — you or a service/repair center technician can enter repair details here
                   and immediately validate scan-verifiable hardware changes via Quick Scan.
                 </p>
+              )}
+
+              {nemotronEnabled && isServiceAction && allowedForSelectedType && (
+                <div className="claim-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <span className="text-muted-sm">
+                      Pre-fill from a service invoice, receipt, or part label photo (PNG/JPEG, max 5 MB).
+                    </span>
+                    <input
+                      ref={receiptInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg"
+                      style={{ display: 'none' }}
+                      onChange={handleReceiptUpload}
+                    />
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      disabled={extractingDoc}
+                      onClick={() => receiptInputRef.current?.click()}
+                    >
+                      <Upload size={13} />
+                      <span>{extractingDoc ? 'Reading Receipt…' : 'Upload receipt'}</span>
+                    </button>
+                  </div>
+                  <span className="text-muted-sm" style={{ color: 'var(--warning)' }}>
+                    Do not upload images that show personal information.
+                  </span>
+                </div>
               )}
 
               <div className="form-field">

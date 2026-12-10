@@ -17,6 +17,7 @@ import {
 import { supabase, verificationStatusMeta } from '../lib/supabase';
 import type { PublicPassport } from '../types';
 import { QrCodeCard } from './QrCodeCard';
+import { PassportAssistant } from './PassportAssistant';
 
 interface Props {
   deviceId: string;
@@ -150,6 +151,56 @@ export function PublicPassportView({ deviceId, embeddedPassport, onExitPublicVie
           Public Passport: Owner personal details, login credentials, internal IDs, hostnames, MAC/IP addresses, and raw serials are hidden.
         </span>
       </div>
+
+      {/* Feature 2: Plain-Language Buyer Verdict + Collapsed Breakdown */}
+      {trust_score && (trust_score.analysis?.plain_summary || (trust_score.breakdown && trust_score.breakdown.length > 0)) && (
+        <div className="card card-full">
+          {trust_score.analysis?.plain_summary && (() => {
+            const plain = trust_score.analysis.plain_summary;
+            const badgeCls =
+              plain.badge === 'verified_original'
+                ? 'badge-success'
+                : plain.badge === 'authorized_upgrade'
+                  ? 'badge-info'
+                  : 'badge-warning';
+            const badgeText =
+              plain.badge === 'verified_original'
+                ? 'Verified Original'
+                : plain.badge === 'authorized_upgrade'
+                  ? 'Authorized Upgrade'
+                  : 'Needs Inspection';
+            return (
+              <div className="plain-verdict-box" style={{ marginBottom: trust_score.breakdown?.length ? 10 : 0 }}>
+                <div className="plain-verdict-top">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <ShieldCheck size={15} />
+                    <strong>Plain-Language Verdict</strong>
+                  </div>
+                  <span className={`badge ${badgeCls}`}>{badgeText}</span>
+                </div>
+                <p className="plain-verdict-text">{plain.summary}</p>
+              </div>
+            );
+          })()}
+
+          {Array.isArray(trust_score.breakdown) && trust_score.breakdown.length > 0 && (
+            <details className="breakdown-collapsible">
+              <summary>Trust Score Breakdown ({trust_score.breakdown.length} factor{trust_score.breakdown.length === 1 ? '' : 's'})</summary>
+              <div className="breakdown-list" style={{ marginTop: 10 }}>
+                {trust_score.breakdown.map((item, i) => (
+                  <div key={i} className="breakdown-item">
+                    <span className="breakdown-factor">{item.factor}</span>
+                    <span className={`breakdown-points ${item.points < 0 ? 'neg' : 'zero'}`}>
+                      {item.points === 0 ? '+0' : item.points}
+                    </span>
+                    <p className="breakdown-reason">{item.reason}</p>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+        </div>
+      )}
 
       {/* Manufacturing, Warranty & QR */}
       <div className="dash-row">
@@ -394,6 +445,9 @@ export function PublicPassportView({ deviceId, embeddedPassport, onExitPublicVie
           </div>
         </div>
       </div>
+
+      {/* Feature 3: Ask This Device Assistant */}
+      <PassportAssistant deviceId={device.device_id} />
     </div>
   );
 }

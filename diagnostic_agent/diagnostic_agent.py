@@ -44,6 +44,7 @@ from trust_score import calculate_trust_score
 from rul import estimate_rul, estimate_health_score
 from ai_analysis import AnalysisContext, analyse
 from jev_client import analyse_with_jev
+from nemotron_features import build_plain_summary
 from supabase_client import get_client
 from config import DEVICE_NICKNAME
 
@@ -306,6 +307,15 @@ def run_diagnostic_scan(
     )
     if jev_result is not None:
         analysis["jev"] = jev_result
+    analysis["plain_summary"] = build_plain_summary(
+        verification_status=verification_status,
+        flags=flags,
+        verified_components=verified_components,
+        score=score,
+        health_score=health_score,
+        rul_months=rul_months,
+        jev_analysis=analysis.get("jev"),
+    )
     analysis["rul_factors"] = rul_factors
     analysis["component_verification"] = component_results
 

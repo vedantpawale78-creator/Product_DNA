@@ -49,6 +49,8 @@ import type {
   HardwareSnapshot,
   Flag,
   PublicPassport,
+  NemotronCapabilities,
+  ResaleSummaryResponse,
 } from './types';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { ManufacturerDashboard } from './components/ManufacturerDashboard';
@@ -58,6 +60,7 @@ import { ScansAndTamperPanel } from './components/ScansAndTamperPanel';
 import { AuthPanel } from './components/AuthPanel';
 import { QrCodeCard } from './components/QrCodeCard';
 import { PublicPassportView } from './components/PublicPassportView';
+import { ResaleCertificate } from './components/ResaleCertificate';
 
 type NavTab =
   | 'welcome'
@@ -215,6 +218,13 @@ export default function App() {
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [localLiveSnap, setLocalLiveSnap] = useState<HardwareSnapshot | null>(null);
   const [activeNav, setActiveNav] = useState<NavTab>('welcome');
+  const [nemotronCaps, setNemotronCaps] = useState<NemotronCapabilities | null>(null);
+  const [resaleState, setResaleState] = useState<{
+    deviceId: string;
+    data: ResaleSummaryResponse | null;
+    error: string | null;
+  } | null>(null);
+  const [resaleLoading, setResaleLoading] = useState(false);
 
   const loadData = useCallback(async (preferredDeviceId?: string, redirectToDashboard = false) => {
     if (!isSupabaseConfigured) {
@@ -365,7 +375,28 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [loadData, publicPreviewId]);
 
+  useEffect(() => {
+    let active = true;
+    fetch(`${AGENT_API_URL}/capabilities`, { signal: AbortSignal.timeout(4000) })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data?.ok) {
+          setNemotronCaps(data as NemotronCapabilities);
+        }
+      })
+      .catch(() => {
+        if (active) setNemotronCaps(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
   const device = devices.find((d) => d.device_id === selectedDeviceId) || devices[0] || null;
+  const resaleSummary =
+    device && resaleState && resaleState.deviceId === device.device_id ? resaleState.data : null;
+  const resaleError =
+    device && resaleState && resaleState.deviceId === device.device_id ? resaleState.error : null;
   const latestScan = scans[0];
   const hw: HardwareSnapshot = useMemo(
     () => latestScan?.snapshot || device?.original_hardware || device?.baseline_snapshot || {},
@@ -708,6 +739,8 @@ export default function App() {
             profile={profile}
             devices={devices}
             requests={regRequests}
+            accessToken={accessToken}
+            nemotronEnabled={Boolean(nemotronCaps?.features?.triage)}
             onRefresh={() => loadData()}
             onSelectDevice={(id) => {
               setSelectedDeviceId(id);
@@ -956,15 +989,72 @@ export default function App() {
 
         {!loading && !connectionError && device && activeNav === 'passport' && (
           <div className="dash">
-            <div className="card card-full">
-              <div className="section-header">
-                <span className="section-icon"><QrCode size={16} /></span>
-                <span>Digital Product Passport & Public QR Code</span>
+            <div className="card card-full no-print">
+              <div className="section-header" style={{ justifyContent: 'space-between' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="section-icon"><QrCode size={16} /></span>
+                  <span>Digital Product Passport & Public QR Code</span>
+                </div>
+                {nemotronCaps?.features?.resale_summary &&
+                  profile &&
+                  ['owner', 'manufacturer', 'admin'].includes(profile.role as string) && (
+                    <button
+                      type="button"
+                      className="btn-primary-sm"
+                      disabled={resaleLoading}
+                      onClick={async () => {
+                        setResaleLoading(true);
+                        setResaleState({ deviceId: device.device_id, data: null, error: null });
+                        try {
+                          const res = await fetch(
+                            `${AGENT_API_URL}/passport/${encodeURIComponent(device.device_id)}/resale-summary`,
+                            {
+                              method: 'POST',
+                              headers: {
+                                ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+                              },
+                              signal: AbortSignal.timeout(25000),
+                            }
+                          );
+                          const data = await res.json().catch(() => ({}));
+                          if (!res.ok || !data.ok) {
+                            throw new Error(data.error || 'Failed to generate resale certificate.');
+                          }
+                          setResaleState({
+                            deviceId: device.device_id,
+                            data: data as ResaleSummaryResponse,
+                            error: null,
+                          });
+                        } catch (err: unknown) {
+                          setResaleState({
+                            deviceId: device.device_id,
+                            data: null,
+                            error: err instanceof Error ? err.message : 'Unable to generate resale certificate.',
+                          });
+                        } finally {
+                          setResaleLoading(false);
+                        }
+                      }}
+                    >
+                      <Sparkles size={13} />
+                      <span>{resaleLoading ? 'Generating Certificate…' : 'Generate Resale Certificate'}</span>
+                    </button>
+                  )}
               </div>
               <QrCodeCard deviceId={device.device_id} onOpenPublicView={() => setPublicPreviewId(device.device_id)} />
+              {resaleError && (
+                <div className="alert-banner alert-err" style={{ marginTop: 12 }}>
+                  <span>{resaleError}</span>
+                </div>
+              )}
             </div>
+            {resaleSummary && nemotronCaps?.features?.resale_summary && (
+              <ResaleCertificate deviceId={device.device_id} data={resaleSummary} />
+            )}
             {embeddedPublicPassport && (
-              <PublicPassportView deviceId={device.device_id} embeddedPassport={embeddedPublicPassport} />
+              <div className="no-print">
+                <PublicPassportView deviceId={device.device_id} embeddedPassport={embeddedPublicPassport} />
+              </div>
             )}
           </div>
         )}
@@ -976,6 +1066,7 @@ export default function App() {
             pendingTransfer={pendingTransfer}
             profile={profile}
             accessToken={accessToken}
+            nemotronEnabled={Boolean(nemotronCaps?.features?.document_extraction)}
             onRefresh={() => loadData(device.device_id)}
           />
         )}

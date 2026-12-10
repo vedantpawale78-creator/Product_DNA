@@ -28,6 +28,11 @@ GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
 OPENAI_API_KEY: str = os.getenv("OPENAI_API_KEY", "")
 JEV_API_KEY: str = os.getenv("JEV_API_KEY", "")
 JEV_MODEL: str = os.getenv("JEV_MODEL", "")
+NVIDIA_API_KEY: str = os.getenv("NVIDIA_API_KEY", "")
+NEMOTRON_BASE_URL: str = os.getenv("NEMOTRON_BASE_URL", "") or "https://integrate.api.nvidia.com/v1"
+NEMOTRON_TEXT_MODEL: str = os.getenv("NEMOTRON_TEXT_MODEL", "") or "nvidia/nemotron-3-super-120b-a12b"
+NEMOTRON_VISION_MODEL: str = os.getenv("NEMOTRON_VISION_MODEL", "") or "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+NEMOTRON_THINKING: bool = os.getenv("NEMOTRON_THINKING", "").strip().lower() in ("1", "true", "yes", "on")
 API_SERVER_HOST: str = os.getenv("API_SERVER_HOST", "127.0.0.1")
 API_SERVER_PORT: int = int(os.getenv("API_SERVER_PORT", "8787"))
 
