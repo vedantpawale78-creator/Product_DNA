@@ -463,7 +463,7 @@ def device_auth_register():
 
 @app.route("/manufacturer/devices", methods=["GET"])
 def manufacturer_devices():
-    """Return all registered devices and owner contact info for an authenticated manufacturer."""
+    """Return only registered device names and public passport IDs for an authenticated manufacturer."""
     _, _, err_resp = _require_roles({"manufacturer", "admin"})
     if err_resp is not None:
         return err_resp
@@ -471,21 +471,26 @@ def manufacturer_devices():
         client = get_client()
         dev_rows = (
             client.table("device")
-            .select("*")
+            .select("device_id,nickname,manufacturer_name,brand,model_name,created_at")
             .order("created_at", desc=True)
             .limit(1000)
             .execute()
             .data
             or []
         )
-        owner_ids = sorted({d["owner_id"] for d in dev_rows if d.get("owner_id")})
-        owners_by_id: dict[str, Any] = {}
-        for oid in owner_ids:
-            try:
-                owners_by_id[oid] = _get_owner_details(oid)
-            except Exception:
-                continue
-        return jsonify({"ok": True, "devices": dev_rows, "owners_by_id": owners_by_id}), 200
+        safe_devices = [
+            {
+                "device_id": d.get("device_id"),
+                "nickname": d.get("nickname"),
+                "manufacturer_name": d.get("manufacturer_name"),
+                "brand": d.get("brand"),
+                "model_name": d.get("model_name"),
+                "created_at": d.get("created_at"),
+            }
+            for d in dev_rows
+            if d.get("device_id")
+        ]
+        return jsonify({"ok": True, "devices": safe_devices}), 200
     except Exception:
         err = traceback.format_exc()
         print(f"[api] manufacturer/devices error:\n{err}")

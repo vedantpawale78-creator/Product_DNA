@@ -1,5 +1,5 @@
 // src/components/ManufacturerDashboard.tsx
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import {
   Factory,
   Cpu,
@@ -7,19 +7,11 @@ import {
   AlertCircle,
   QrCode,
   ExternalLink,
-  AlertTriangle,
-  Copy,
-  Check,
-  Stethoscope,
 } from 'lucide-react';
-import { supabase, AGENT_API_URL, verificationStatusMeta, getErrorMessage } from '../lib/supabase';
+import { supabase, AGENT_API_URL, getErrorMessage } from '../lib/supabase';
 import type {
   Device,
-  DeviceOwnerInfo,
   HardwareSnapshot,
-  RegistrationRequest,
-  Scan,
-  TriageResult,
   UserProfile,
 } from '../types';
 import { QrCodeCard } from './QrCodeCard';
@@ -27,28 +19,17 @@ import { QrCodeCard } from './QrCodeCard';
 interface Props {
   profile: UserProfile;
   devices: Device[];
-  ownersById?: Record<string, DeviceOwnerInfo>;
-  requests: RegistrationRequest[];
-  accessToken?: string | null;
-  nemotronEnabled?: boolean;
   onRefresh: () => Promise<void>;
-  onSelectDevice: (deviceId: string) => void;
   onOpenPublicPassport: (deviceId: string) => void;
 }
 
 export function ManufacturerDashboard({
   profile,
   devices,
-  ownersById = {},
-  requests,
-  accessToken = null,
-  nemotronEnabled = false,
   onRefresh,
-  onSelectDevice,
   onOpenPublicPassport,
 }: Props) {
   const [deviceSearch, setDeviceSearch] = useState('');
-  const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'claimed' | 'unclaimed'>('all');
   const [manufacturerName, setManufacturerName] = useState(profile.organization || '');
   const [brand, setBrand] = useState('');
   const [modelName, setModelName] = useState('');
@@ -77,69 +58,6 @@ export function ManufacturerDashboard({
   const [submitting, setSubmitting] = useState(false);
   const [createdResult, setCreatedResult] = useState<{ deviceId: string } | null>(null);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-  const [flaggedScans, setFlaggedScans] = useState<Scan[]>([]);
-  const [triageBusyId, setTriageBusyId] = useState<string | null>(null);
-  const [triageByScan, setTriageByScan] = useState<Record<string, TriageResult>>({});
-  const [copiedTicketScanId, setCopiedTicketScanId] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (!nemotronEnabled || devices.length === 0) {
-      return;
-    }
-    let active = true;
-    const deviceIds = devices.map((d) => d.device_id);
-    supabase
-      .from('scans')
-      .select('*')
-      .in('device_id', deviceIds)
-      .order('created_at', { ascending: false })
-      .limit(30)
-      .then(({ data }) => {
-        if (!active) return;
-        const rows = (data || []) as Scan[];
-        setFlaggedScans(rows.filter((s) => Array.isArray(s.flags) && s.flags.length > 0));
-      });
-    return () => {
-      active = false;
-    };
-  }, [nemotronEnabled, devices]);
-
-  const visibleFlaggedScans = nemotronEnabled && devices.length > 0 ? flaggedScans : [];
-
-  const handleTriageScan = async (scanId: string) => {
-    setTriageBusyId(scanId);
-    setFeedback(null);
-    try {
-      const res = await fetch(`${AGENT_API_URL}/triage/${encodeURIComponent(scanId)}`, {
-        method: 'POST',
-        headers: {
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        },
-        signal: AbortSignal.timeout(25000),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok || !data.triage) {
-        throw new Error(data.error || 'Triage failed.');
-      }
-      setTriageByScan((prev) => ({ ...prev, [scanId]: data.triage as TriageResult }));
-    } catch (err: unknown) {
-      setFeedback({ type: 'err', text: getErrorMessage(err, 'Unable to triage flagged scan.') });
-    } finally {
-      setTriageBusyId(null);
-    }
-  };
-
-  const handleCopyTicket = async (scanId: string, triage: TriageResult) => {
-    const draft = triage.draft_ticket;
-    const text = `[${draft.priority.toUpperCase()}] ${draft.title}\n\n${draft.description}`;
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedTicketScanId(scanId);
-      setTimeout(() => setCopiedTicketScanId(null), 2000);
-    } catch {
-      // Clipboard API unavailable
-    }
-  };
 
   const handleAutofillFromAgent = async () => {
     setAutofilling(true);
@@ -407,262 +325,70 @@ export function ManufacturerDashboard({
         </form>
       </div>
 
-      {/* Registered Products List */}
-      <div className="dash-row">
-        <div className="card">
-          <div className="section-header">
-            <span className="section-icon"><Factory size={16} /></span>
-            <span>All Registered Devices ({devices.length})</span>
-          </div>
-          {devices.length === 0 ? (
-            <p className="text-muted-sm">No devices registered yet.</p>
-          ) : (
-            (() => {
-              const q = deviceSearch.trim().toLowerCase();
-              const claimedCount = devices.filter((d) => Boolean(d.owner_id)).length;
-              const unclaimedCount = devices.length - claimedCount;
-              const filteredDevices = devices.filter((d) => {
-                if (ownershipFilter === 'claimed' && !d.owner_id) return false;
-                if (ownershipFilter === 'unclaimed' && d.owner_id) return false;
-                if (!q) return true;
-                const owner = d.owner_id ? ownersById[d.owner_id] : undefined;
-                const haystack = [
-                  d.device_id,
-                  d.serial_number,
-                  d.manufacturer_name,
-                  d.brand,
-                  d.model_name,
-                  d.nickname,
-                  owner?.full_name,
-                  owner?.email,
-                  owner?.phone,
-                  owner?.locality,
-                  owner?.user_code,
-                ]
-                  .filter(Boolean)
-                  .join(' ')
-                  .toLowerCase();
-                return haystack.includes(q);
-              });
-
-              return (
-                <div className="form-stack">
-                  <div className="welcome-search-row" style={{ marginTop: 0 }}>
-                    <input
-                      type="text"
-                      className="welcome-input"
-                      placeholder="Filter by Device ID, Serial, Model, or Owner Name / Email / Locality…"
-                      value={deviceSearch}
-                      onChange={(e) => setDeviceSearch(e.target.value)}
-                    />
-                  </div>
-                  <div className="auth-tabs" style={{ marginBottom: 4 }}>
-                    <button
-                      type="button"
-                      className={`btn-secondary ${ownershipFilter === 'all' ? 'tab-active' : ''}`}
-                      onClick={() => setOwnershipFilter('all')}
-                    >
-                      All ({devices.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn-secondary ${ownershipFilter === 'claimed' ? 'tab-active' : ''}`}
-                      onClick={() => setOwnershipFilter('claimed')}
-                    >
-                      Claimed ({claimedCount})
-                    </button>
-                    <button
-                      type="button"
-                      className={`btn-secondary ${ownershipFilter === 'unclaimed' ? 'tab-active' : ''}`}
-                      onClick={() => setOwnershipFilter('unclaimed')}
-                    >
-                      Unclaimed ({unclaimedCount})
-                    </button>
-                  </div>
-
-                  {filteredDevices.length === 0 ? (
-                    <p className="text-muted-sm">No devices match your filter.</p>
-                  ) : (
-                    <div className="timeline-list">
-                      {filteredDevices.map((d) => {
-                        const vMeta = verificationStatusMeta(d.verification_status);
-                        const owner = d.owner_id ? ownersById[d.owner_id] : undefined;
-                        return (
-                          <div key={d.device_id} className="timeline-item">
-                            <div className="timeline-top">
-                              <strong>{d.brand || d.manufacturer_name} {d.model_name || d.nickname}</strong>
-                              <div style={{ display: 'flex', gap: 6 }}>
-                                <span className={`badge badge-${vMeta.badgeType}`}>{vMeta.label}</span>
-                                <span className={`badge ${d.owner_id ? 'badge-info' : 'badge-muted'}`}>
-                                  {d.owner_id ? 'Claimed' : 'Unclaimed'}
-                                </span>
-                              </div>
-                            </div>
-                            <div className="timeline-meta">
-                              <span className="mono-val">{d.device_id}</span>
-                              {d.serial_number && <span>· S/N: {d.serial_number}</span>}
-                              {d.manufacturing_date && <span>· Mfg: {d.manufacturing_date}</span>}
-                            </div>
-                            {owner && (
-                              <div className="timeline-meta" style={{ marginTop: 4 }}>
-                                <span>
-                                  Owner: <strong>{owner.full_name || owner.email}</strong>
-                                  {owner.user_code ? ` (${owner.user_code})` : ''}
-                                  {owner.email ? ` · ${owner.email}` : ''}
-                                  {owner.phone ? ` · ${owner.phone}` : ''}
-                                  {owner.locality ? ` · ${owner.locality}` : ''}
-                                </span>
-                              </div>
-                            )}
-                            <div className="form-actions" style={{ marginTop: 8 }}>
-                              <button type="button" className="btn-secondary" onClick={() => onSelectDevice(d.device_id)}>
-                                Inspect Dashboard
-                              </button>
-                              <button type="button" className="btn-secondary" onClick={() => onOpenPublicPassport(d.device_id)}>
-                                <ExternalLink size={12} /> Public QR Passport
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              );
-            })()
-          )}
+      {/* Registered Devices List (Names & Public Passports Only) */}
+      <div className="card card-full">
+        <div className="section-header">
+          <span className="section-icon"><Factory size={16} /></span>
+          <span>Registered Devices ({devices.length})</span>
         </div>
+        {devices.length === 0 ? (
+          <p className="text-muted-sm">No devices registered yet.</p>
+        ) : (
+          (() => {
+            const q = deviceSearch.trim().toLowerCase();
+            const filteredDevices = devices.filter((d) => {
+              if (!q) return true;
+              const displayName = [d.brand, d.model_name, d.nickname, d.manufacturer_name]
+                .filter(Boolean)
+                .join(' ')
+                .toLowerCase();
+              return displayName.includes(q);
+            });
 
-        {/* Open Registration Requests */}
-        <div className="card">
-          <div className="section-header">
-            <span className="section-icon"><AlertCircle size={16} /></span>
-            <span>Buyer Registration Requests ({requests.length})</span>
-          </div>
-          {requests.length === 0 ? (
-            <p className="text-muted-sm">No pending registration requests.</p>
-          ) : (
-            <div className="timeline-list">
-              {requests.map((r) => (
-                <div key={r.id} className="timeline-item">
-                  <div className="timeline-top">
-                    <strong className="mono-val">S/N: {r.serial_number}</strong>
-                    <span className="badge badge-warning">{r.status}</span>
-                  </div>
-                  <div className="timeline-meta">
-                    <span>{r.brand || '—'} {r.model_name || ''}</span>
-                    <span>· {new Date(r.created_at).toLocaleString()}</span>
-                  </div>
-                  {r.notes && <p className="timeline-desc">{r.notes}</p>}
-                  {r.status === 'open' && (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      style={{ marginTop: 8 }}
-                      onClick={() => {
-                        setSerialNumber(r.serial_number);
-                        if (r.brand) setBrand(r.brand);
-                        if (r.model_name) setModelName(r.model_name);
-                      }}
-                    >
-                      Pre-fill Registration Form
-                    </button>
-                  )}
+            return (
+              <div className="form-stack">
+                <div className="welcome-search-row" style={{ marginTop: 0 }}>
+                  <input
+                    type="text"
+                    className="welcome-input"
+                    placeholder="Filter by registered device name…"
+                    value={deviceSearch}
+                    onChange={(e) => setDeviceSearch(e.target.value)}
+                  />
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
 
-      {/* Feature 4: Flagged Scans Advisory Triage */}
-      {nemotronEnabled && (
-        <div className="card card-full">
-          <div className="section-header">
-            <span className="section-icon"><AlertTriangle size={16} /></span>
-            <span>Flagged Scans — Advisory Triage ({visibleFlaggedScans.length})</span>
-          </div>
-          {visibleFlaggedScans.length === 0 ? (
-            <p className="text-muted-sm">No flagged scans found across registered devices.</p>
-          ) : (
-            <div className="timeline-list">
-              {visibleFlaggedScans.map((scan) => {
-                const dev = devices.find((d) => d.device_id === scan.device_id);
-                const triage = triageByScan[scan.id];
-                const isBusy = triageBusyId === scan.id;
-                return (
-                  <div key={scan.id} className="timeline-item">
-                    <div className="timeline-top">
-                      <strong>
-                        {dev ? `${dev.brand || ''} ${dev.model_name || dev.nickname}`.trim() : scan.device_id}
-                      </strong>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <span className="badge badge-warning">{scan.flags.length} Flag(s)</span>
-                        <button
-                          type="button"
-                          className="btn-secondary"
-                          disabled={isBusy}
-                          onClick={() => void handleTriageScan(scan.id)}
-                        >
-                          <Stethoscope size={13} />
-                          <span>{isBusy ? 'Triaging…' : 'Triage'}</span>
-                        </button>
-                      </div>
-                    </div>
-                    <div className="timeline-meta">
-                      <span>Scan: {scan.scan_type || 'verification'}</span>
-                      <span>· {new Date(scan.created_at).toLocaleString()}</span>
-                    </div>
-
-                    {triage && (
-                      <div className="triage-result-box">
-                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                          <strong style={{ fontSize: 13 }}>{triage.summary}</strong>
-                          <span className="badge badge-info">Priority: {triage.draft_ticket.priority}</span>
-                        </div>
-                        {triage.likely_causes.length > 0 && (
-                          <div>
-                            <div className="sub-section-label">Likely Causes</div>
-                            <ul className="recs-list">
-                              {triage.likely_causes.map((c, idx) => (
-                                <li key={idx} className="text-muted-sm">• {c}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        {triage.next_inspection_steps.length > 0 && (
-                          <div>
-                            <div className="sub-section-label">Next Inspection Steps</div>
-                            <ul className="recs-list">
-                              {triage.next_inspection_steps.map((step, idx) => (
-                                <li key={idx} className="text-muted-sm">• {step}</li>
-                              ))}
-                            </ul>
-                          </div>
-                        )}
-                        <div className="timeline-item" style={{ marginTop: 4 }}>
-                          <div className="timeline-top">
-                            <strong>Draft Ticket: {triage.draft_ticket.title}</strong>
+                {filteredDevices.length === 0 ? (
+                  <p className="text-muted-sm">No devices match your filter.</p>
+                ) : (
+                  <div className="timeline-list">
+                    {filteredDevices.map((d) => {
+                      const deviceName =
+                        [d.brand || d.manufacturer_name, d.model_name || d.nickname]
+                          .filter(Boolean)
+                          .join(' ')
+                          .trim() || 'Registered Device';
+                      return (
+                        <div key={d.device_id} className="timeline-item">
+                          <div className="timeline-top" style={{ alignItems: 'center' }}>
+                            <strong>{deviceName}</strong>
                             <button
                               type="button"
                               className="btn-secondary"
-                              onClick={() => void handleCopyTicket(scan.id, triage)}
+                              onClick={() => onOpenPublicPassport(d.device_id)}
                             >
-                              {copiedTicketScanId === scan.id ? <Check size={12} /> : <Copy size={12} />}
-                              <span>{copiedTicketScanId === scan.id ? 'Copied' : 'Copy Ticket Draft'}</span>
+                              <ExternalLink size={12} /> Public Passport
                             </button>
                           </div>
-                          <p className="timeline-desc">{triage.draft_ticket.description}</p>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
+                )}
+              </div>
+            );
+          })()
+        )}
+      </div>
     </div>
   );
 }

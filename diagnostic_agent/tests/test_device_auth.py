@@ -293,19 +293,47 @@ def test_manufacturer_devices_endpoint_requires_manufacturer_and_lists_all(fake_
         {"id": owner_id, "email": "owner@example.com", "role": "owner", "full_name": "Neha"},
     ])
     client.db["device"].extend([
-        {"device_id": "PDNA-1", "serial_number": "S1", "owner_id": owner_id, "created_at": "2026-01-02T00:00:00Z"},
-        {"device_id": "PDNA-2", "serial_number": "S2", "owner_id": None, "created_at": "2026-01-01T00:00:00Z"},
+        {
+            "device_id": "PDNA-1",
+            "serial_number": "S1",
+            "manufacturer_name": "HP",
+            "brand": "HP",
+            "model_name": "Pavilion 15",
+            "nickname": "HP Pavilion 15",
+            "owner_id": owner_id,
+            "created_at": "2026-01-02T00:00:00Z",
+        },
+        {
+            "device_id": "PDNA-2",
+            "serial_number": "S2",
+            "manufacturer_name": "LENOVO",
+            "brand": "Lenovo",
+            "model_name": "LOQ 15",
+            "nickname": "Lenovo LOQ 15",
+            "owner_id": None,
+            "created_at": "2026-01-01T00:00:00Z",
+        },
     ])
 
     # Non-manufacturer rejected
     r_forbid = http.get("/manufacturer/devices", headers={"Authorization": f"Bearer {owner_id}"})
     assert r_forbid.status_code == 403
 
-    # Manufacturer receives all devices + owner details
+    # Manufacturer receives ONLY registered device names and public passport IDs (no owner PII or serial numbers)
     r_ok = http.get("/manufacturer/devices", headers={"Authorization": f"Bearer {mfg_id}"})
     assert r_ok.status_code == 200
     body = r_ok.get_json()
     assert body["ok"] is True
+    assert "owners_by_id" not in body
     assert len(body["devices"]) == 2
-    assert body["owners_by_id"][owner_id]["locality"] == "Mumbai"
-    assert body["owners_by_id"][owner_id]["user_code"] == "USR-12345678"
+    assert set(body["devices"][0].keys()) == {
+        "device_id",
+        "nickname",
+        "manufacturer_name",
+        "brand",
+        "model_name",
+        "created_at",
+    }
+    assert body["devices"][0]["model_name"] == "Pavilion 15"
+    assert "owner_id" not in body["devices"][0]
+    assert "serial_number" not in body["devices"][0]

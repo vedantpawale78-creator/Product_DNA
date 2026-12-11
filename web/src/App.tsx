@@ -45,14 +45,12 @@ import type {
   TamperEvent,
   LifecycleEvent,
   OwnershipTransfer,
-  RegistrationRequest,
   UserProfile,
   HardwareSnapshot,
   Flag,
   PublicPassport,
   NemotronCapabilities,
   ResaleSummaryResponse,
-  DeviceOwnerInfo,
   UserAgentPreferences,
   TamperSensorStatus,
 } from './types';
@@ -214,8 +212,6 @@ export default function App() {
   const [tamperEvents, setTamperEvents] = useState<TamperEvent[]>([]);
   const [lifecycleEvents, setLifecycleEvents] = useState<LifecycleEvent[]>([]);
   const [pendingTransfer, setPendingTransfer] = useState<OwnershipTransfer | null>(null);
-  const [regRequests, setRegRequests] = useState<RegistrationRequest[]>([]);
-  const [ownersById, setOwnersById] = useState<Record<string, DeviceOwnerInfo>>({});
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
 
@@ -307,23 +303,21 @@ export default function App() {
       if (!session?.user) {
         // Signed out -> first-time Welcome screen (Auto-Detect Device)
         setDevices([]);
-        setOwnersById({});
         setSelectedDeviceId(null);
         setScans([]);
         setLatestScore(null);
         setTamperEvents([]);
         setLifecycleEvents([]);
         setPendingTransfer(null);
-        setRegRequests([]);
         setLoading(false);
         setRefreshing(false);
         return;
       }
 
+      const isMfgRole = canRegisterDevice(loadedProfile?.role);
       let list: Device[] = [];
-      let nextOwnersById: Record<string, DeviceOwnerInfo> = {};
 
-      if (canRegisterDevice(loadedProfile?.role) && session.access_token) {
+      if (isMfgRole && session.access_token) {
         try {
           const mfgRes = await fetch(`${AGENT_API_URL}/manufacturer/devices`, {
             headers: { Authorization: `Bearer ${session.access_token}` },
@@ -332,7 +326,6 @@ export default function App() {
           const mfgJson = await mfgRes.json().catch(() => null);
           if (mfgRes.ok && mfgJson?.ok && Array.isArray(mfgJson.devices)) {
             list = mfgJson.devices as Device[];
-            nextOwnersById = (mfgJson.owners_by_id || {}) as Record<string, DeviceOwnerInfo>;
           }
         } catch {
           // Local agent offline; fall back to direct Supabase query below
@@ -344,7 +337,11 @@ export default function App() {
       if (list.length === 0) {
         let devQuery = supabase
           .from('device')
-          .select('*')
+          .select(
+            isMfgRole
+              ? 'device_id,nickname,manufacturer_name,brand,model_name,created_at'
+              : '*'
+          )
           .order('created_at', { ascending: false });
 
         if (isOwnerOrBuyer) {
@@ -352,30 +349,30 @@ export default function App() {
         }
 
         const { data: devRows, error: devErr } = await devQuery.limit(
-          canRegisterDevice(loadedProfile?.role) ? 1000 : isOwnerOrBuyer ? 10 : 50
+          isMfgRole ? 1000 : isOwnerOrBuyer ? 10 : 50
         );
 
         if (devErr) {
           throw new Error(devErr.message || 'Unable to query devices from Supabase.');
         }
         list = (devRows || []) as Device[];
-
-        if (canRegisterDevice(loadedProfile?.role)) {
-          const ownerIds = Array.from(new Set(list.map((d) => d.owner_id).filter(Boolean))) as string[];
-          if (ownerIds.length > 0) {
-            const { data: ownerProfiles } = await supabase
-              .from('user_profiles')
-              .select('id,email,full_name,phone,locality,user_code,role')
-              .in('id', ownerIds);
-            for (const op of (ownerProfiles || []) as DeviceOwnerInfo[]) {
-              nextOwnersById[op.id] = op;
-            }
-          }
-        }
       }
 
       setDevices(list);
-      setOwnersById(nextOwnersById);
+
+      if (isMfgRole) {
+        // Manufacturers only see registered device names and their public passports
+        setSelectedDeviceId(null);
+        setScans([]);
+        setLatestScore(null);
+        setTamperEvents([]);
+        setLifecycleEvents([]);
+        setPendingTransfer(null);
+        setActiveNav((prev) => (redirectToDashboard || prev !== 'account' ? 'manufacturer' : 'account'));
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
 
       const ownedDevice = list.find((d) => d.owner_id === session.user.id);
       const targetId =
@@ -386,17 +383,6 @@ export default function App() {
             : ownedDevice?.device_id ?? list[0]?.device_id ?? null;
 
       setSelectedDeviceId(targetId);
-
-      if (canRegisterDevice(loadedProfile?.role)) {
-        const { data: reqData } = await supabase
-          .from('registration_requests')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(30);
-        setRegRequests((reqData || []) as RegistrationRequest[]);
-      } else {
-        setRegRequests([]);
-      }
 
       if (targetId) {
         const [scRes, tsRes, tmRes, lcRes, trRes] = await Promise.all([
@@ -680,12 +666,12 @@ export default function App() {
 
   const navItems: Array<{ id: NavTab; icon: React.ReactNode; tip: string; visible: boolean }> = [
     { id: 'welcome', icon: <Search size={19} />, tip: 'Auto-Detect & Device Access', visible: !profile },
-    { id: 'scans', icon: <Zap size={19} />, tip: 'Scan & Verify Hardware', visible: Boolean(profile) },
+    { id: 'scans', icon: <Zap size={19} />, tip: 'Scan & Verify Hardware', visible: !isManufacturer && Boolean(profile) },
     { id: 'manufacturer', icon: <Factory size={19} />, tip: 'Manufacturer Portal', visible: isManufacturer },
-    { id: 'overview', icon: <Home size={19} />, tip: 'Device Overview', visible: Boolean(device) },
-    { id: 'hardware', icon: <Cpu size={19} />, tip: 'Hardware Inventory', visible: Boolean(device) },
-    { id: 'passport', icon: <QrCode size={19} />, tip: 'QR Passport', visible: Boolean(device) },
-    { id: 'lifecycle', icon: <History size={19} />, tip: 'Lifecycle & Transfers', visible: Boolean(device) },
+    { id: 'overview', icon: <Home size={19} />, tip: 'Device Overview', visible: !isManufacturer && Boolean(device) },
+    { id: 'hardware', icon: <Cpu size={19} />, tip: 'Hardware Inventory', visible: !isManufacturer && Boolean(device) },
+    { id: 'passport', icon: <QrCode size={19} />, tip: 'QR Passport', visible: !isManufacturer && Boolean(device) },
+    { id: 'lifecycle', icon: <History size={19} />, tip: 'Lifecycle & Transfers', visible: !isManufacturer && Boolean(device) },
     { id: 'account', icon: <UserCheck size={19} />, tip: profile ? 'Account & Profile' : 'Manufacturer / Partner Sign In', visible: true },
   ];
 
@@ -746,7 +732,7 @@ export default function App() {
               </div>
             )}
 
-            {devices.length > 1 && profile?.role !== 'owner' && profile?.role !== 'buyer' && (
+            {!isManufacturer && devices.length > 1 && profile?.role !== 'owner' && profile?.role !== 'buyer' && (
               <select
                 className="device-select"
                 value={device?.device_id || ''}
@@ -763,7 +749,7 @@ export default function App() {
               </select>
             )}
 
-            {device && (
+            {!isManufacturer && device && (
               <div className="device-chip" title="ProductDNA Device ID">
                 <Fingerprint size={13} />
                 <span className="device-chip-id">{device.device_id}</span>
@@ -775,7 +761,7 @@ export default function App() {
               <span style={{ fontSize: 11 }}>{profile ? ROLE_LABELS[profile.role] : 'Sign In'}</span>
             </button>
 
-            {device && allowScan && (
+            {!isManufacturer && device && allowScan && (
               <button
                 type="button"
                 className={`quick-scan-btn ${scanning ? 'scanning' : ''}`}
@@ -807,6 +793,7 @@ export default function App() {
 
         {/* Live Physical Magnet-Loss & Reconnect Hardware Scan Banner (top of dashboard) */}
         {!loading &&
+          !isManufacturer &&
           device &&
           sensorStatus &&
           (!sensorStatus.device_id || sensorStatus.device_id === device.device_id) &&
@@ -926,16 +913,7 @@ export default function App() {
           <ManufacturerDashboard
             profile={profile}
             devices={devices}
-            ownersById={ownersById}
-            requests={regRequests}
-            accessToken={accessToken}
-            nemotronEnabled={Boolean(nemotronCaps?.features?.triage)}
             onRefresh={() => loadData()}
-            onSelectDevice={(id) => {
-              setSelectedDeviceId(id);
-              void loadData(id);
-              setActiveNav('overview');
-            }}
             onOpenPublicPassport={(id) => setPublicPreviewId(id)}
           />
         )}
