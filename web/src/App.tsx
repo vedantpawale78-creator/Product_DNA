@@ -1,8 +1,9 @@
 // src/App.tsx
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import {
   RefreshCw,
   Shield,
+  ShieldAlert,
   Cpu,
   HardDrive,
   Battery,
@@ -51,6 +52,9 @@ import type {
   PublicPassport,
   NemotronCapabilities,
   ResaleSummaryResponse,
+  DeviceOwnerInfo,
+  UserAgentPreferences,
+  TamperSensorStatus,
 } from './types';
 import { WelcomeScreen } from './components/WelcomeScreen';
 import { ManufacturerDashboard } from './components/ManufacturerDashboard';
@@ -61,6 +65,9 @@ import { AuthPanel } from './components/AuthPanel';
 import { QrCodeCard } from './components/QrCodeCard';
 import { PublicPassportView } from './components/PublicPassportView';
 import { ResaleCertificate } from './components/ResaleCertificate';
+import { NextBestActionCard } from './components/NextBestActionCard';
+import { WeeklyDigestCard } from './components/WeeklyDigestCard';
+import { PhysicalTamperSection } from './components/PhysicalTamperSection';
 
 type NavTab =
   | 'welcome'
@@ -208,6 +215,7 @@ export default function App() {
   const [lifecycleEvents, setLifecycleEvents] = useState<LifecycleEvent[]>([]);
   const [pendingTransfer, setPendingTransfer] = useState<OwnershipTransfer | null>(null);
   const [regRequests, setRegRequests] = useState<RegistrationRequest[]>([]);
+  const [ownersById, setOwnersById] = useState<Record<string, DeviceOwnerInfo>>({});
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
 
@@ -219,6 +227,16 @@ export default function App() {
   const [localLiveSnap, setLocalLiveSnap] = useState<HardwareSnapshot | null>(null);
   const [activeNav, setActiveNav] = useState<NavTab>('welcome');
   const [nemotronCaps, setNemotronCaps] = useState<NemotronCapabilities | null>(null);
+  const [agentPrefs, setAgentPrefs] = useState<UserAgentPreferences>({
+    preferred_language: 'en',
+    weekly_digest_enabled: true,
+    digest_in_app_enabled: true,
+    digest_email_enabled: false,
+  });
+  const [nbaRefreshTick, setNbaRefreshTick] = useState(0);
+  const [sensorStatus, setSensorStatus] = useState<TamperSensorStatus | null>(null);
+  const sensorVerifyingRef = useRef(false);
+  const lastTamperEventRef = useRef<string | null>(null);
   const [resaleState, setResaleState] = useState<{
     deviceId: string;
     data: ResaleSummaryResponse | null;
@@ -252,20 +270,44 @@ export default function App() {
           .limit(1)
           .maybeSingle();
 
-        loadedProfile = prof
+        const meta = (session.user.user_metadata || {}) as Record<string, unknown>;
+        const baseProf = prof
           ? (prof as UserProfile)
           : {
               id: session.user.id,
               email: session.user.email || '',
-              role: 'buyer',
+              role: ((meta.role as UserProfile['role']) || 'owner'),
               created_at: session.user.created_at,
             };
+
+        loadedProfile = {
+          ...baseProf,
+          full_name: baseProf.full_name || (typeof meta.full_name === 'string' ? meta.full_name : null),
+          user_code: baseProf.user_code || (typeof meta.user_code === 'string' ? meta.user_code : null),
+          phone: baseProf.phone || (typeof meta.phone === 'string' ? meta.phone : null),
+          locality: baseProf.locality || (typeof meta.locality === 'string' ? meta.locality : null),
+        };
+
+        if (session.access_token) {
+          fetch(`${AGENT_API_URL}/agents/preferences`, {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+            signal: AbortSignal.timeout(4000),
+          })
+            .then((r) => (r.ok ? r.json() : null))
+            .then((p) => {
+              if (p?.ok && p.preferences) {
+                setAgentPrefs(p.preferences as UserAgentPreferences);
+              }
+            })
+            .catch(() => null);
+        }
       }
       setProfile(loadedProfile);
 
       if (!session?.user) {
-        // Signed out -> first-time Welcome screen (no empty dashboard)
+        // Signed out -> first-time Welcome screen (Auto-Detect Device)
         setDevices([]);
+        setOwnersById({});
         setSelectedDeviceId(null);
         setScans([]);
         setLatestScore(null);
@@ -278,25 +320,70 @@ export default function App() {
         return;
       }
 
-      const { data: devRows, error: devErr } = await supabase
-        .from('device')
-        .select('*')
-        .order('created_at', { ascending: false })
-        .limit(50);
+      let list: Device[] = [];
+      let nextOwnersById: Record<string, DeviceOwnerInfo> = {};
 
-      if (devErr) {
-        throw new Error(devErr.message || 'Unable to query devices from Supabase.');
+      if (canRegisterDevice(loadedProfile?.role) && session.access_token) {
+        try {
+          const mfgRes = await fetch(`${AGENT_API_URL}/manufacturer/devices`, {
+            headers: { Authorization: `Bearer ${session.access_token}` },
+            signal: AbortSignal.timeout(8000),
+          });
+          const mfgJson = await mfgRes.json().catch(() => null);
+          if (mfgRes.ok && mfgJson?.ok && Array.isArray(mfgJson.devices)) {
+            list = mfgJson.devices as Device[];
+            nextOwnersById = (mfgJson.owners_by_id || {}) as Record<string, DeviceOwnerInfo>;
+          }
+        } catch {
+          // Local agent offline; fall back to direct Supabase query below
+        }
       }
 
-      const list = (devRows || []) as Device[];
-      setDevices(list);
+      const isOwnerOrBuyer = !loadedProfile?.role || loadedProfile.role === 'owner' || loadedProfile.role === 'buyer';
 
+      if (list.length === 0) {
+        let devQuery = supabase
+          .from('device')
+          .select('*')
+          .order('created_at', { ascending: false });
+
+        if (isOwnerOrBuyer) {
+          devQuery = devQuery.eq('owner_id', session.user.id);
+        }
+
+        const { data: devRows, error: devErr } = await devQuery.limit(
+          canRegisterDevice(loadedProfile?.role) ? 1000 : isOwnerOrBuyer ? 10 : 50
+        );
+
+        if (devErr) {
+          throw new Error(devErr.message || 'Unable to query devices from Supabase.');
+        }
+        list = (devRows || []) as Device[];
+
+        if (canRegisterDevice(loadedProfile?.role)) {
+          const ownerIds = Array.from(new Set(list.map((d) => d.owner_id).filter(Boolean))) as string[];
+          if (ownerIds.length > 0) {
+            const { data: ownerProfiles } = await supabase
+              .from('user_profiles')
+              .select('id,email,full_name,phone,locality,user_code,role')
+              .in('id', ownerIds);
+            for (const op of (ownerProfiles || []) as DeviceOwnerInfo[]) {
+              nextOwnersById[op.id] = op;
+            }
+          }
+        }
+      }
+
+      setDevices(list);
+      setOwnersById(nextOwnersById);
+
+      const ownedDevice = list.find((d) => d.owner_id === session.user.id);
       const targetId =
         preferredDeviceId && list.some((d) => d.device_id === preferredDeviceId)
           ? preferredDeviceId
           : selectedDeviceId && list.some((d) => d.device_id === selectedDeviceId)
             ? selectedDeviceId
-            : list[0]?.device_id ?? null;
+            : ownedDevice?.device_id ?? list[0]?.device_id ?? null;
 
       setSelectedDeviceId(targetId);
 
@@ -364,6 +451,7 @@ export default function App() {
     } finally {
       setLoading(false);
       setRefreshing(false);
+      setNbaRefreshTick((t) => t + 1);
     }
   }, [selectedDeviceId]);
 
@@ -519,6 +607,49 @@ export default function App() {
     };
   }, [device, hw, latestScan, latestScore, lifecycleEvents, pendingTransfer, scans]);
 
+  useEffect(() => {
+    if (publicPreviewId || !accessToken || !device?.device_id) return;
+    let active = true;
+
+    const pollSensor = async () => {
+      try {
+        const res = await fetch(`${AGENT_API_URL}/tamper/sensor/status`, {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          signal: AbortSignal.timeout(5000),
+        });
+        const body = (await res.json().catch(() => null)) as TamperSensorStatus | null;
+        if (!active || !res.ok || !body?.ok) return;
+        setSensorStatus(body);
+
+        const nowVerifying = Boolean(body.verification_in_progress);
+        const currAlertId = body.latest_alert?.event_id ?? null;
+        if (
+          (sensorVerifyingRef.current && !nowVerifying) ||
+          (currAlertId && currAlertId !== lastTamperEventRef.current)
+        ) {
+          lastTamperEventRef.current = currAlertId;
+          void loadData(device.device_id);
+        }
+        sensorVerifyingRef.current = nowVerifying;
+      } catch {
+        // Local agent offline
+      }
+    };
+
+    const initTimer = window.setTimeout(() => {
+      void pollSensor();
+    }, 0);
+    const interval = window.setInterval(() => {
+      void pollSensor();
+    }, 1500);
+
+    return () => {
+      active = false;
+      window.clearTimeout(initTimer);
+      window.clearInterval(interval);
+    };
+  }, [publicPreviewId, accessToken, device?.device_id, loadData]);
+
   if (publicPreviewId) {
     return (
       <PublicPassportView
@@ -548,14 +679,14 @@ export default function App() {
   const isManufacturer = canRegisterDevice(profile?.role);
 
   const navItems: Array<{ id: NavTab; icon: React.ReactNode; tip: string; visible: boolean }> = [
-    { id: 'welcome', icon: <Search size={19} />, tip: 'Lookup & Claim Device', visible: !profile },
+    { id: 'welcome', icon: <Search size={19} />, tip: 'Auto-Detect & Device Access', visible: !profile },
     { id: 'scans', icon: <Zap size={19} />, tip: 'Scan & Verify Hardware', visible: Boolean(profile) },
     { id: 'manufacturer', icon: <Factory size={19} />, tip: 'Manufacturer Portal', visible: isManufacturer },
     { id: 'overview', icon: <Home size={19} />, tip: 'Device Overview', visible: Boolean(device) },
     { id: 'hardware', icon: <Cpu size={19} />, tip: 'Hardware Inventory', visible: Boolean(device) },
     { id: 'passport', icon: <QrCode size={19} />, tip: 'QR Passport', visible: Boolean(device) },
     { id: 'lifecycle', icon: <History size={19} />, tip: 'Lifecycle & Transfers', visible: Boolean(device) },
-    { id: 'account', icon: <UserCheck size={19} />, tip: 'Account & Roles', visible: true },
+    { id: 'account', icon: <UserCheck size={19} />, tip: profile ? 'Account & Profile' : 'Manufacturer / Partner Sign In', visible: true },
   ];
 
   return (
@@ -615,7 +746,7 @@ export default function App() {
               </div>
             )}
 
-            {devices.length > 1 && (
+            {devices.length > 1 && profile?.role !== 'owner' && profile?.role !== 'buyer' && (
               <select
                 className="device-select"
                 value={device?.device_id || ''}
@@ -674,6 +805,59 @@ export default function App() {
           </div>
         )}
 
+        {/* Live Physical Magnet-Loss & Reconnect Hardware Scan Banner (top of dashboard) */}
+        {!loading &&
+          device &&
+          sensorStatus &&
+          (!sensorStatus.device_id || sensorStatus.device_id === device.device_id) &&
+          (sensorStatus.enclosure_state === 'tampered' ||
+            sensorStatus.verification_in_progress ||
+            Boolean(sensorStatus.latest_alert)) && (
+            <div
+              className={`alert-banner ${
+                sensorStatus.enclosure_state === 'tampered' ||
+                sensorStatus.verification_in_progress ||
+                sensorStatus.latest_alert?.verification_outcome === 'tampering_detected_changes_found'
+                  ? 'alert-err'
+                  : 'alert-ok'
+              }`}
+              style={{ marginBottom: 16, justifyContent: 'space-between', flexWrap: 'wrap' }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                <ShieldAlert size={18} />
+                <div>
+                  <div style={{ fontWeight: 700 }}>
+                    {sensorStatus.enclosure_state === 'tampered'
+                      ? 'Physical Tampering Detected — Magnet Connection Lost'
+                      : sensorStatus.verification_in_progress
+                        ? 'Magnet Reconnected — Running Full Hardware Scan…'
+                        : 'Hardware Scan Complete After Tamper Event'}
+                  </div>
+                  <div style={{ fontSize: 12 }}>
+                    {sensorStatus.enclosure_state === 'tampered'
+                      ? 'The enclosure was opened (magnet separated). Reconnect the magnet to automatically scan all hardware and detect changes.'
+                      : sensorStatus.verification_in_progress
+                        ? 'Scanning CPU, RAM, Storage, GPU, Motherboard, BIOS, Battery, and Security against baseline…'
+                        : sensorStatus.latest_alert?.verification_outcome === 'tampering_detected_changes_found'
+                          ? `Tampering Detected – Hardware Changes Found: ${sensorStatus.latest_alert.changed_components.join(', ') || 'components modified'}.`
+                          : sensorStatus.latest_alert?.verification_outcome === 'tampering_detected_no_changes'
+                            ? 'Tampering Detected – Full hardware scan completed with no hardware changes found.'
+                            : sensorStatus.latest_alert?.verification_outcome === 'hardware_verification_failed'
+                              ? 'Hardware Verification Failed (tamper event retained).'
+                              : 'Magnet connection lost on ESP-12E reed sensor (enclosure opened).'}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary"
+                onClick={() => setActiveNav('scans')}
+              >
+                View Tamper & Verification Report
+              </button>
+            </div>
+          )}
+
         {/* Disconnected State */}
         {!loading && connectionError && activeNav !== 'account' && (
           <div className="dash">
@@ -711,6 +895,11 @@ export default function App() {
         {!loading && activeNav === 'account' && (
           <AuthPanel
             profile={profile}
+            accessToken={accessToken}
+            selectedDeviceId={device?.device_id || null}
+            preferences={agentPrefs}
+            onPreferencesUpdated={(prefs) => setAgentPrefs(prefs)}
+            onGoToAutoDetect={() => setActiveNav('welcome')}
             onAuthChange={async (linkedDeviceId, redirectToDashboard) => {
               await loadData(linkedDeviceId, Boolean(redirectToDashboard));
               if (!redirectToDashboard && !linkedDeviceId) {
@@ -720,15 +909,14 @@ export default function App() {
           />
         )}
 
-        {/* Welcome / Lookup / Claim Tab */}
+        {/* Welcome / Auto-Detect / Owner Onboarding Tab */}
         {!loading && !connectionError && activeNav === 'welcome' && (
           <WelcomeScreen
             profile={profile}
             onOpenAuth={() => setActiveNav('account')}
             onOpenPublicPassport={(id) => setPublicPreviewId(id)}
-            onDeviceClaimed={async (id) => {
-              await loadData(id);
-              setActiveNav('overview');
+            onDeviceAuthSuccess={async (id) => {
+              await loadData(id, true);
             }}
           />
         )}
@@ -738,6 +926,7 @@ export default function App() {
           <ManufacturerDashboard
             profile={profile}
             devices={devices}
+            ownersById={ownersById}
             requests={regRequests}
             accessToken={accessToken}
             nemotronEnabled={Boolean(nemotronCaps?.features?.triage)}
@@ -754,6 +943,20 @@ export default function App() {
         {/* Device Overview & Tabs (only when a device is linked/selected) */}
         {!loading && !connectionError && device && activeNav === 'overview' && (
           <div className="dash">
+            <NextBestActionCard
+              deviceId={device.device_id}
+              accessToken={accessToken}
+              language={agentPrefs.preferred_language}
+              refreshTrigger={nbaRefreshTick}
+              onExecuteAction={(target) => {
+                if (target === 'verify_hardware') {
+                  void triggerScan();
+                } else if (['lifecycle', 'scans', 'hardware', 'overview', 'passport', 'account'].includes(target)) {
+                  setActiveNav(target as NavTab);
+                }
+              }}
+            />
+
             <div className="dash-row">
               <div className="card card-identity">
                 <div className="card-hdr" style={{ justifyContent: 'space-between' }}>
@@ -982,6 +1185,23 @@ export default function App() {
                 )}
               </div>
             </div>
+
+            <WeeklyDigestCard
+              deviceId={device.device_id}
+              accessToken={accessToken}
+              language={agentPrefs.preferred_language}
+              compact
+              onOpenSettings={() => setActiveNav('account')}
+            />
+
+            <PhysicalTamperSection
+              deviceId={device.device_id}
+              accessToken={accessToken}
+              tamperEvents={tamperEvents}
+              allowConfigure={allowScan}
+              onRefresh={() => loadData(device.device_id)}
+              onViewVerificationReport={() => setActiveNav('scans')}
+            />
           </div>
         )}
 
@@ -1067,6 +1287,7 @@ export default function App() {
             profile={profile}
             accessToken={accessToken}
             nemotronEnabled={Boolean(nemotronCaps?.features?.document_extraction)}
+            language={agentPrefs.preferred_language}
             onRefresh={() => loadData(device.device_id)}
           />
         )}
@@ -1074,6 +1295,7 @@ export default function App() {
         {!loading && !connectionError && activeNav === 'scans' && (
           device ? (
             <ScansAndTamperPanel
+              deviceId={device.device_id}
               scans={scans}
               tamperEvents={tamperEvents}
               profile={profile}
@@ -1081,15 +1303,15 @@ export default function App() {
               scanning={scanning}
               onTriggerScan={triggerScan}
               onRefresh={() => loadData(device.device_id)}
+              onViewVerificationReport={() => setActiveNav('overview')}
             />
           ) : (
             <WelcomeScreen
               profile={profile}
               onOpenAuth={() => setActiveNav('account')}
               onOpenPublicPassport={(id) => setPublicPreviewId(id)}
-              onDeviceClaimed={async (id) => {
-                await loadData(id);
-                setActiveNav('overview');
+              onDeviceAuthSuccess={async (id) => {
+                await loadData(id, true);
               }}
             />
           )

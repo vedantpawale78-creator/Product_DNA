@@ -191,6 +191,7 @@ def run_diagnostic_scan(
     triggered_by: str | None = None,
     explicit_device_id: str | None = None,
     snapshot_override: dict | None = None,
+    existing_tamper_event: dict | None = None,
 ) -> dict[str, Any]:
     """
     Collect hardware, match against the manufacturer-registered passport,
@@ -231,8 +232,8 @@ def run_diagnostic_scan(
         for e in lifecycle_events
     )
 
-    recorded_tamper: dict | None = None
-    if tamper_event_input:
+    recorded_tamper: dict | None = existing_tamper_event
+    if recorded_tamper is None and tamper_event_input:
         recorded_tamper = record_tamper_event(device_id, tamper_event_input)
 
     scan_id = _insert_scan(
@@ -256,16 +257,26 @@ def run_diagnostic_scan(
     tamper_events_this_scan: list[dict] = []
     if recorded_tamper:
         new_tamper_status = "verified_change" if hw_changed else "verified_no_change"
-        update_tamper_result(
-            recorded_tamper["id"],
-            new_status=new_tamper_status,
-            scan_id=scan_id,
-            changed_components=changed_components,
-            flags=flags,
-            existing_metadata=recorded_tamper.get("metadata"),
+        outcome = (
+            "tampering_detected_changes_found"
+            if hw_changed
+            else "tampering_detected_no_changes"
         )
+        if recorded_tamper.get("id"):
+            update_tamper_result(
+                recorded_tamper["id"],
+                new_status=new_tamper_status,
+                scan_id=scan_id,
+                changed_components=changed_components,
+                flags=flags,
+                existing_metadata=recorded_tamper.get("metadata"),
+                processing_status="completed",
+                verification_outcome=outcome,
+            )
         recorded_tamper["status"] = new_tamper_status
         recorded_tamper["scan_id"] = scan_id
+        recorded_tamper["processing_status"] = "completed"
+        recorded_tamper["verification_outcome"] = outcome
         tamper_events_this_scan = [recorded_tamper]
 
     verification_status = _determine_verification_status(

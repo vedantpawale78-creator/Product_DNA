@@ -3,37 +3,64 @@ import { useEffect, useRef, useState } from 'react';
 import {
   QrCode,
   Search,
-  UserCheck,
   ShieldCheck,
   AlertTriangle,
+  ExternalLink,
+  CheckCircle2,
+  UserCheck,
   Camera,
   X,
-  KeyRound,
-  CheckCircle2,
-  Send,
-  ExternalLink,
   Cpu,
+  UserPlus,
+  Lock,
 } from 'lucide-react';
-import { supabase, AGENT_API_URL, verificationStatusMeta, getErrorMessage } from '../lib/supabase';
+import {
+  supabase,
+  AGENT_API_URL,
+  verificationStatusMeta,
+  getErrorMessage,
+} from '../lib/supabase';
 import type { PublicPassport, UserProfile } from '../types';
 
 interface Props {
   profile: UserProfile | null;
   onOpenAuth: () => void;
   onOpenPublicPassport: (deviceId: string) => void;
-  onDeviceClaimed: (deviceId: string) => Promise<void>;
+  onDeviceAuthSuccess: (deviceId?: string) => Promise<void>;
 }
+
+type DetectedDeviceSummary = {
+  device_id: string;
+  serial_number?: string | null;
+  manufacturer_name?: string | null;
+  brand?: string | null;
+  model_name?: string | null;
+  nickname?: string | null;
+  manufacturing_date?: string | null;
+  warranty_months?: number | null;
+};
+
+type DeviceAuthState =
+  | { kind: 'idle' }
+  | { kind: 'logging_in'; email: string; userCode?: string | null; deviceId: string }
+  | { kind: 'needs_account'; device: DetectedDeviceSummary }
+  | { kind: 'error'; message: string };
+
+type LookupState =
+  | { kind: 'idle' }
+  | { kind: 'found'; deviceId: string; passport: PublicPassport }
+  | { kind: 'not_found'; query: string }
+  | { kind: 'error'; message: string };
 
 function extractDeviceIdFromInput(raw: string): string {
   const trimmed = raw.trim();
+  if (!trimmed) return '';
   try {
-    if (trimmed.includes('passport=')) {
-      const url = new URL(trimmed.startsWith('http') ? trimmed : `https://example.com/${trimmed}`);
-      const p = url.searchParams.get('passport');
-      if (p) return p.trim();
-    }
+    const url = new URL(trimmed);
+    const param = url.searchParams.get('passport');
+    if (param) return param.trim();
   } catch {
-    // Not a URL; treat as raw serial or device ID
+    // Plain serial or Device ID
   }
   return trimmed;
 }
@@ -42,46 +69,132 @@ export function WelcomeScreen({
   profile,
   onOpenAuth,
   onOpenPublicPassport,
-  onDeviceClaimed,
+  onDeviceAuthSuccess,
 }: Props) {
+  const [deviceAuth, setDeviceAuth] = useState<DeviceAuthState>({ kind: 'idle' });
+  const [detecting, setDetecting] = useState(false);
+
+  // Device-bound Owner Account Creation (only Name, Email, Phone, Locality — no password)
+  const [ownerName, setOwnerName] = useState('');
+  const [ownerEmail, setOwnerEmail] = useState('');
+  const [ownerPhone, setOwnerPhone] = useState('');
+  const [ownerLocality, setOwnerLocality] = useState('');
+  const [creatingAccount, setCreatingAccount] = useState(false);
+
+  // Public Passport Lookup (optional secondary lookup by Serial / QR)
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
-  const [detecting, setDetecting] = useState(false);
-  const [lookupState, setLookupState] = useState<
-    | { kind: 'idle' }
-    | { kind: 'found'; deviceId: string; passport: PublicPassport }
-    | { kind: 'not_found'; query: string }
-    | { kind: 'error'; message: string }
-  >({ kind: 'idle' });
+  const [lookupState, setLookupState] = useState<LookupState>({ kind: 'idle' });
+  const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
-  // QR Camera scanner state
   const [cameraOpen, setCameraOpen] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
-  // Claim / Accept Transfer state
-  const [claiming, setClaiming] = useState(false);
-  const [actionMsg, setActionMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const completeOtpLogin = async (tokenHash: string, deviceId?: string) => {
+    const { error } = await supabase.auth.verifyOtp({
+      token_hash: tokenHash,
+      type: 'magiclink',
+    });
+    if (error) {
+      throw error;
+    }
+    await onDeviceAuthSuccess(deviceId);
+  };
 
-  // Unregistered device request state
-  const [reqBrand, setReqBrand] = useState('');
-  const [reqModel, setReqModel] = useState('');
-  const [reqEmail, setReqEmail] = useState(profile?.email || '');
-  const [reqNotes, setReqNotes] = useState('');
-  const [reqSubmitted, setReqSubmitted] = useState(false);
-
-  const performLookup = async (rawInput: string) => {
-    const cleaned = extractDeviceIdFromInput(rawInput);
-    if (!cleaned) return;
-    setSearching(true);
+  const handleAutoDetectDevice = async () => {
+    setDetecting(true);
     setActionMsg(null);
-    setReqSubmitted(false);
+    setDeviceAuth({ kind: 'idle' });
 
     try {
-      const { data, error } = await supabase.rpc('lookup_device_public', { p_query: cleaned });
+      const res = await fetch(`${AGENT_API_URL}/device-auth/detect`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Could not detect this device.');
+      }
+
+      if (data.status === 'account_exists') {
+        setDeviceAuth({
+          kind: 'logging_in',
+          email: data.email,
+          userCode: data.user_code,
+          deviceId: data.device_id,
+        });
+        await completeOtpLogin(data.token_hash, data.device_id);
+        return;
+      }
+
+      if (data.status === 'needs_account') {
+        setDeviceAuth({
+          kind: 'needs_account',
+          device: data.device as DetectedDeviceSummary,
+        });
+        return;
+      }
+
+      throw new Error('Unexpected response from local device agent.');
+    } catch (err: unknown) {
+      setDeviceAuth({
+        kind: 'error',
+        message: `${getErrorMessage(err, 'Auto-detect failed.')} (Run python diagnostic_agent/api_server.py on this device.)`,
+      });
+    } finally {
+      setDetecting(false);
+    }
+  };
+
+  const handleCreateOwnerAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (deviceAuth.kind !== 'needs_account') return;
+
+    setCreatingAccount(true);
+    setActionMsg(null);
+    try {
+      const res = await fetch(`${AGENT_API_URL}/device-auth/register`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: ownerName.trim(),
+          email: ownerEmail.trim(),
+          phone: ownerPhone.trim(),
+          locality: ownerLocality.trim(),
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || 'Failed to create owner account.');
+      }
+
+      setActionMsg({
+        type: 'ok',
+        text: `Account created (${data.user_code}) and linked to this device. Opening your dashboard…`,
+      });
+      await completeOtpLogin(data.token_hash, data.device_id);
+    } catch (err: unknown) {
+      setActionMsg({
+        type: 'err',
+        text: getErrorMessage(err, 'Could not create owner account.'),
+      });
+    } finally {
+      setCreatingAccount(false);
+    }
+  };
+
+  const performLookup = async (rawInput: string) => {
+    const clean = extractDeviceIdFromInput(rawInput);
+    if (!clean) return;
+    setSearching(true);
+    setActionMsg(null);
+    try {
+      const { data, error } = await supabase.rpc('lookup_device_public', { p_query: clean });
       if (error) throw error;
       if (!data || !data.found) {
-        setLookupState({ kind: 'not_found', query: cleaned });
+        setLookupState({ kind: 'not_found', query: clean });
       } else {
         setLookupState({
           kind: 'found',
@@ -90,7 +203,7 @@ export function WelcomeScreen({
         });
       }
     } catch (err: unknown) {
-      const msg = getErrorMessage(err, 'Lookup failed. Check Supabase connection.');
+      const msg = getErrorMessage(err, 'Lookup failed.');
       setLookupState({
         kind: 'error',
         message: msg.includes('lookup_device_public')
@@ -102,32 +215,6 @@ export function WelcomeScreen({
     }
   };
 
-  const handleAutoDetect = async () => {
-    setDetecting(true);
-    setActionMsg(null);
-    try {
-      const res = await fetch(`${AGENT_API_URL}/hardware`, { signal: AbortSignal.timeout(30000) });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'Local agent unavailable.');
-      }
-      const detected = data.detected_serial || data.suggested_device_id;
-      if (!detected) {
-        throw new Error('Could not detect a unique hardware serial or Device ID.');
-      }
-      setQuery(detected);
-      await performLookup(detected);
-    } catch (err: unknown) {
-      setLookupState({
-        kind: 'error',
-        message: `${getErrorMessage(err, 'Auto-detect failed.')} (Run python diagnostic_agent/api_server.py or enter Serial/Device ID manually.)`,
-      });
-    } finally {
-      setDetecting(false);
-    }
-  };
-
-  // Optional native BarcodeDetector QR camera scan
   useEffect(() => {
     if (!cameraOpen) return;
     let stream: MediaStream | null = null;
@@ -146,7 +233,13 @@ export function WelcomeScreen({
           await videoRef.current.play();
         }
 
-        const BD = (window as unknown as { BarcodeDetector?: new (opts: { formats: string[] }) => { detect: (el: HTMLVideoElement) => Promise<Array<{ rawValue: string }>> } }).BarcodeDetector;
+        const BD = (
+          window as unknown as {
+            BarcodeDetector?: new (opts: { formats: string[] }) => {
+              detect: (el: HTMLVideoElement) => Promise<Array<{ rawValue: string }>>;
+            };
+          }
+        ).BarcodeDetector;
         if (!BD) {
           setCameraError('Live QR decoding is unavailable in this browser. Paste the QR link or Device ID below.');
           return;
@@ -182,79 +275,167 @@ export function WelcomeScreen({
     };
   }, [cameraOpen]);
 
-  const handleClaim = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (lookupState.kind !== 'found') return;
-    if (!profile) {
-      onOpenAuth();
-      return;
-    }
-
-    setClaiming(true);
-    setActionMsg(null);
-    try {
-      const rpcName = lookupState.passport.device.has_pending_transfer
-        ? 'accept_ownership_transfer'
-        : 'claim_device';
-
-      const params = { p_device_id: lookupState.deviceId };
-
-      const { error } = await supabase.rpc(rpcName, params);
-      if (error) throw error;
-
-      setActionMsg({
-        type: 'ok',
-        text:
-          rpcName === 'accept_ownership_transfer'
-            ? 'Ownership transfer accepted! Opening your device dashboard…'
-            : 'Device claimed and linked to your account!',
-      });
-      await onDeviceClaimed(lookupState.deviceId);
-    } catch (err: unknown) {
-      setActionMsg({
-        type: 'err',
-        text: getErrorMessage(err, 'Verification failed.'),
-      });
-    } finally {
-      setClaiming(false);
-    }
-  };
-
-  const handleRequestRegistration = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (lookupState.kind !== 'not_found') return;
-    try {
-      const { error } = await supabase.from('registration_requests').insert({
-        serial_number: lookupState.query,
-        brand: reqBrand.trim() || null,
-        model_name: reqModel.trim() || null,
-        requester_id: profile?.id || null,
-        requester_email: (reqEmail || profile?.email || '').trim() || null,
-        notes: reqNotes.trim() || null,
-      });
-      if (error) throw error;
-      setReqSubmitted(true);
-    } catch (err: unknown) {
-      setActionMsg({
-        type: 'err',
-        text: getErrorMessage(err, 'Could not submit request.'),
-      });
-    }
-  };
-
   return (
     <div className="welcome-wrap">
+      {/* Primary Owner Device Auto-Detect Hero */}
       <div className="card welcome-hero-card">
         <div className="welcome-badge-row">
-          <span className="badge badge-info">Manufacturer-Verified Passport</span>
+          <span className="badge badge-info">Device-Bound Owner Access</span>
           {profile && <span className="badge badge-success">Signed in: {profile.email}</span>}
         </div>
         <h2 className="welcome-title">Welcome to ProductDNA</h2>
-        <p className="welcome-sub">Register your device to access its Digital Product Passport.</p>
+        <p className="welcome-sub">
+          Auto-detect this device to sign straight into your owner dashboard, or create your owner account if this is a new device.
+        </p>
 
-        {/* Primary 3 actions: Scan QR Code, Enter Serial Number, Sign In */}
+        <div className="form-actions" style={{ marginTop: 14, flexWrap: 'wrap' }}>
+          {!profile && (
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={handleAutoDetectDevice}
+              disabled={detecting}
+              style={{ padding: '11px 20px', fontSize: 14 }}
+            >
+              <Cpu size={16} />
+              <span>{detecting ? 'Detecting This Device…' : 'Auto-Detect This Device'}</span>
+            </button>
+          )}
+          {!profile && (
+            <button type="button" className="btn-secondary" onClick={onOpenAuth}>
+              <Lock size={14} />
+              <span>Manufacturer / Partner Sign In</span>
+            </button>
+          )}
+        </div>
+
+        <p className="text-muted-sm" style={{ marginTop: 10 }}>
+          No password required for device owners — access is verified directly from this physical device.
+        </p>
+      </div>
+
+      {/* Auto-Detect Feedback / Outcomes */}
+      {deviceAuth.kind === 'error' && (
+        <div className="alert-banner alert-err">
+          <AlertTriangle size={15} />
+          <span>{deviceAuth.message}</span>
+        </div>
+      )}
+
+      {deviceAuth.kind === 'logging_in' && (
+        <div className="alert-banner alert-ok">
+          <CheckCircle2 size={15} />
+          <span>
+            Verified device <strong>{deviceAuth.deviceId}</strong> — signing in to{' '}
+            <strong>{deviceAuth.email}</strong>
+            {deviceAuth.userCode ? ` (${deviceAuth.userCode})` : ''}…
+          </span>
+        </div>
+      )}
+
+      {/* No Owner Account Yet -> Create Owner Account */}
+      {deviceAuth.kind === 'needs_account' && (
+        <div className="card">
+          <div className="section-header">
+            <span className="section-icon"><UserPlus size={16} /></span>
+            <span>Create Owner Account for This Device</span>
+            <div className="section-header-action">
+              <span className="badge badge-info">New Device</span>
+            </div>
+          </div>
+
+          <div className="detail-grid" style={{ marginBottom: 16 }}>
+            <div className="stat-item">
+              <span className="stat-label">Manufacturer</span>
+              <span className="stat-value">{deviceAuth.device.manufacturer_name || '—'}</span>
+            </div>
+            <div className="stat-item">
+              <span className="stat-label">Brand & Model</span>
+              <span className="stat-value">
+                {deviceAuth.device.brand || ''} {deviceAuth.device.model_name || deviceAuth.device.nickname}
+              </span>
+            </div>
+            <div className="stat-item">
+              <span className="stat-label">ProductDNA ID</span>
+              <span className="stat-value mono-val">{deviceAuth.device.device_id}</span>
+            </div>
+            <div className="stat-item">
+              <span className="stat-label">Serial Number</span>
+              <span className="stat-value mono-val">{deviceAuth.device.serial_number || '—'}</span>
+            </div>
+          </div>
+
+          {actionMsg && (
+            <div className={`alert-banner ${actionMsg.type === 'ok' ? 'alert-ok' : 'alert-err'}`} style={{ marginBottom: 12 }}>
+              {actionMsg.type === 'ok' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
+              <span>{actionMsg.text}</span>
+            </div>
+          )}
+
+          <form onSubmit={handleCreateOwnerAccount} className="form-stack">
+            <p className="text-muted-sm">
+              Enter your details below to register and link this device. A unique User ID is generated automatically — no password needed.
+            </p>
+            <div className="form-grid-2">
+              <div className="form-field">
+                <label>Full Name *</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerName}
+                  onChange={(e) => setOwnerName(e.target.value)}
+                  placeholder="Your full name"
+                />
+              </div>
+              <div className="form-field">
+                <label>Email *</label>
+                <input
+                  type="email"
+                  required
+                  value={ownerEmail}
+                  onChange={(e) => setOwnerEmail(e.target.value)}
+                  placeholder="you@example.com"
+                />
+              </div>
+              <div className="form-field">
+                <label>Phone Number *</label>
+                <input
+                  type="tel"
+                  required
+                  value={ownerPhone}
+                  onChange={(e) => setOwnerPhone(e.target.value)}
+                  placeholder="+91 98765 43210"
+                />
+              </div>
+              <div className="form-field">
+                <label>Locality / City *</label>
+                <input
+                  type="text"
+                  required
+                  value={ownerLocality}
+                  onChange={(e) => setOwnerLocality(e.target.value)}
+                  placeholder="e.g., Pune, Maharashtra"
+                />
+              </div>
+            </div>
+
+            <button type="submit" className="btn-primary" disabled={creatingAccount} style={{ width: 'fit-content' }}>
+              <UserCheck size={14} />
+              <span>{creatingAccount ? 'Creating Account & Linking Device…' : 'Create Account & Open Dashboard'}</span>
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Secondary: Public QR / Serial Passport Lookup */}
+      <div className="card">
+        <div className="section-header">
+          <span className="section-icon"><QrCode size={16} /></span>
+          <span>Public Passport Lookup (Read-Only)</span>
+        </div>
         <form
           className="welcome-search-row"
+          style={{ marginTop: 0 }}
           onSubmit={(e) => {
             e.preventDefault();
             void performLookup(query);
@@ -263,17 +444,13 @@ export function WelcomeScreen({
           <input
             type="text"
             className="welcome-input"
-            placeholder="Enter Device Serial Number or ProductDNA ID (e.g., PDNA-...)"
+            placeholder="Enter Serial Number or ProductDNA ID (e.g., PDNA-...)"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <button type="submit" className="btn-primary" disabled={searching || !query.trim()}>
+          <button type="submit" className="btn-secondary" disabled={searching || !query.trim()}>
             <Search size={15} />
-            <span>{searching ? 'Checking…' : 'Lookup Serial'}</span>
-          </button>
-          <button type="button" className="btn-secondary" onClick={handleAutoDetect} disabled={detecting}>
-            <Cpu size={15} />
-            <span>{detecting ? 'Detecting…' : 'Auto-Detect This PC'}</span>
+            <span>{searching ? 'Checking…' : 'Lookup Passport'}</span>
           </button>
           <button
             type="button"
@@ -284,19 +461,12 @@ export function WelcomeScreen({
             }}
           >
             <QrCode size={15} />
-            <span>Scan QR Code</span>
+            <span>Scan QR</span>
           </button>
-          {!profile && (
-            <button type="button" className="btn-secondary" onClick={onOpenAuth}>
-              <UserCheck size={15} />
-              <span>Sign In</span>
-            </button>
-          )}
         </form>
 
-        {/* Camera QR Scanner Modal/Drawer */}
         {cameraOpen && (
-          <div className="qr-scanner-box">
+          <div className="qr-scanner-box" style={{ marginTop: 12 }}>
             <div className="qr-scanner-hdr">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Camera size={15} />
@@ -315,7 +485,6 @@ export function WelcomeScreen({
         )}
       </div>
 
-      {/* Lookup Results */}
       {lookupState.kind === 'error' && (
         <div className="alert-banner alert-err">
           <AlertTriangle size={15} />
@@ -327,7 +496,7 @@ export function WelcomeScreen({
         <div className="card">
           <div className="section-header">
             <span className="section-icon"><ShieldCheck size={16} /></span>
-            <span>Manufacturer Passport Found</span>
+            <span>Public Device Passport</span>
             <div className="section-header-action">
               <span className={`badge badge-${verificationStatusMeta(lookupState.passport.device.verification_status).badgeType}`}>
                 {verificationStatusMeta(lookupState.passport.device.verification_status).label}
@@ -353,116 +522,21 @@ export function WelcomeScreen({
             <div className="stat-item">
               <span className="stat-label">Ownership Status</span>
               <span className="stat-value">
-                {lookupState.passport.device.has_pending_transfer
-                  ? 'Pending Ownership Transfer'
-                  : lookupState.passport.device.is_claimed
-                    ? 'Claimed by Current Owner'
-                    : 'Unclaimed (Factory Ready)'}
+                {lookupState.passport.device.is_claimed ? 'Claimed by Owner' : 'Unclaimed (Factory Ready)'}
               </span>
             </div>
           </div>
 
-          <div className="form-actions" style={{ marginBottom: 16 }}>
-            <button type="button" className="btn-secondary" onClick={() => onOpenPublicPassport(lookupState.deviceId)}>
-              <ExternalLink size={14} /> View Public Passport
-            </button>
-          </div>
-
-          {actionMsg && (
-            <div className={`alert-banner ${actionMsg.type === 'ok' ? 'alert-ok' : 'alert-err'}`} style={{ marginBottom: 12 }}>
-              {actionMsg.type === 'ok' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-              <span>{actionMsg.text}</span>
-            </div>
-          )}
-
-          {(!lookupState.passport.device.is_claimed || lookupState.passport.device.has_pending_transfer) ? (
-            <form onSubmit={handleClaim} className="claim-box">
-              <div className="sub-section-label">
-                {lookupState.passport.device.has_pending_transfer
-                  ? 'Accept Ownership Transfer'
-                  : 'Claim Device Ownership'}
-              </div>
-              <p className="text-muted-sm" style={{ marginBottom: 10 }}>
-                {lookupState.passport.device.has_pending_transfer
-                  ? 'An ownership transfer is pending for this device. Sign in to accept ownership.'
-                  : 'Scanning the QR code identifies the device. Sign in to claim and link ownership to your account.'}
-              </p>
-
-              {!profile ? (
-                <button type="button" className="btn-primary" onClick={onOpenAuth}>
-                  <UserCheck size={14} /> Sign In to Claim Ownership
-                </button>
-              ) : lookupState.passport.device.has_pending_transfer ? (
-                <button type="submit" className="btn-primary" disabled={claiming}>
-                  <KeyRound size={14} />
-                  <span>{claiming ? 'Accepting…' : 'Accept Ownership Transfer'}</span>
-                </button>
-              ) : (
-                <button type="submit" className="btn-primary" disabled={claiming}>
-                  <KeyRound size={14} />
-                  <span>{claiming ? 'Claiming…' : 'Claim Device Ownership'}</span>
-                </button>
-              )}
-            </form>
-          ) : (
-            <div className="role-warn-box">
-              This device is already claimed by an active owner. Only a peer-to-peer ownership transfer initiated by the
-              current owner can change ownership.
-            </div>
-          )}
+          <button type="button" className="btn-secondary" onClick={() => onOpenPublicPassport(lookupState.deviceId)}>
+            <ExternalLink size={14} /> View Full Public Passport
+          </button>
         </div>
       )}
 
       {lookupState.kind === 'not_found' && (
-        <div className="card">
-          <div className="section-header">
-            <span className="section-icon"><AlertTriangle size={16} /></span>
-            <span>Device Not Registered</span>
-            <div className="section-header-action">
-              <span className="badge badge-muted">Not Registered</span>
-            </div>
-          </div>
-
-          <p className="text-muted-sm" style={{ marginBottom: 14 }}>
-            No manufacturer passport was found for <strong>{lookupState.query}</strong>. ProductDNA does not generate
-            unverified manufacturing records automatically. Submit a registration request below to notify the manufacturer.
-          </p>
-
-          {reqSubmitted ? (
-            <div className="alert-banner alert-ok">
-              <CheckCircle2 size={15} />
-              <span>Registration request submitted. The manufacturer can review it in the Manufacturer Portal.</span>
-            </div>
-          ) : (
-            <form onSubmit={handleRequestRegistration} className="form-stack">
-              <div className="form-grid-3">
-                <div className="form-field">
-                  <label>Brand</label>
-                  <input type="text" value={reqBrand} onChange={(e) => setReqBrand(e.target.value)} placeholder="e.g., Lenovo" />
-                </div>
-                <div className="form-field">
-                  <label>Model</label>
-                  <input type="text" value={reqModel} onChange={(e) => setReqModel(e.target.value)} placeholder="e.g., LOQ 15IRX9" />
-                </div>
-                <div className="form-field">
-                  <label>Your Contact Email</label>
-                  <input type="email" value={reqEmail} onChange={(e) => setReqEmail(e.target.value)} placeholder="you@example.com" />
-                </div>
-              </div>
-              <div className="form-field">
-                <label>Notes for Manufacturer</label>
-                <input
-                  type="text"
-                  value={reqNotes}
-                  onChange={(e) => setReqNotes(e.target.value)}
-                  placeholder="Purchase date, retailer, or serial details..."
-                />
-              </div>
-              <button type="submit" className="btn-primary" style={{ width: 'fit-content' }}>
-                <Send size={14} /> Submit Manufacturer Registration Request
-              </button>
-            </form>
-          )}
+        <div className="alert-banner alert-err">
+          <AlertTriangle size={15} />
+          <span>No registered passport found for <strong>{lookupState.query}</strong>.</span>
         </div>
       )}
     </div>

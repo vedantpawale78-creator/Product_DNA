@@ -28,11 +28,12 @@ import {
   getErrorMessage,
 } from '../lib/supabase';
 import type {
+  AgentLanguage,
   Device,
-  ExtractedDocumentFields,
   LifecycleEvent,
   LifecycleEventType,
   OwnershipTransfer,
+  ReceiptExtractionResponse,
   UserProfile,
 } from '../types';
 
@@ -43,6 +44,7 @@ interface Props {
   profile: UserProfile | null;
   accessToken: string | null;
   nemotronEnabled?: boolean;
+  language?: AgentLanguage;
   onRefresh: () => Promise<void>;
 }
 
@@ -64,7 +66,8 @@ export function LifecyclePanel({
   pendingTransfer,
   profile,
   accessToken,
-  nemotronEnabled = false,
+  nemotronEnabled: _nemotronEnabled = false,
+  language = 'en',
   onRefresh,
 }: Props) {
   const role = profile?.role ?? null;
@@ -90,6 +93,31 @@ export function LifecyclePanel({
   const [transferNotes, setTransferNotes] = useState('');
   const [transferBusy, setTransferBusy] = useState(false);
   const [extractingDoc, setExtractingDoc] = useState(false);
+  const [confirmingReceipt, setConfirmingReceipt] = useState(false);
+  const [receiptDraft, setReceiptDraft] = useState<{
+    receiptId: string;
+    fileType: string;
+    extractionSource: string;
+    missingFields: string[];
+    deviceMatch: ReceiptExtractionResponse['device_match'];
+    candidateDevices: ReceiptExtractionResponse['candidate_devices'];
+    selectedDeviceId: string;
+    receiptType: string;
+    eventType: LifecycleEventType;
+    storeOrServiceCenter: string;
+    serviceCenterAddress: string;
+    serviceDate: string;
+    brand: string;
+    model: string;
+    serialNumber: string;
+    partChanged: boolean;
+    component: string;
+    replacementDetails: string;
+    repairDescription: string;
+    amountPaid: string;
+    warrantyInfo: string;
+    confidence: number;
+  } | null>(null);
   const receiptInputRef = useRef<HTMLInputElement | null>(null);
 
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -104,46 +132,64 @@ export function LifecyclePanel({
     try {
       const formData = new FormData();
       formData.append('file', file);
-      const res = await fetch(`${AGENT_API_URL}/lifecycle/extract-document`, {
+      formData.append('device_id', device.device_id);
+      formData.append('lang', language);
+
+      const res = await fetch(`${AGENT_API_URL}/agents/receipt/extract`, {
         method: 'POST',
         headers: {
           ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
         },
         body: formData,
-        signal: AbortSignal.timeout(30000),
+        signal: AbortSignal.timeout(35000),
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data.ok || !data.valid || !data.fields) {
-        throw new Error(data.error || 'Could not extract valid receipt fields from image.');
+      const data = (await res.json().catch(() => ({}))) as Partial<ReceiptExtractionResponse> & { error?: string };
+      if (!res.ok || !data.ok || !data.extracted) {
+        throw new Error(data.error || 'Could not extract receipt information.');
       }
 
-      const f = data.fields as ExtractedDocumentFields;
-      if (['repair', 'hardware_upgrade', 'component_replacement', 'refurbishment', 'recycling'].includes(f.action)) {
-        setEventType(f.action as LifecycleEventType);
-      }
-      if (f.component) {
-        setPartChanged('yes');
-        setComponent(f.component);
-      } else {
-        setPartChanged('no');
-      }
-      if (f.service_center_name) setCenterName(f.service_center_name);
-      if (f.part_description) {
-        setTitle(f.part_description);
-        setNewValue(f.part_serial_or_model || f.part_description);
-      } else if (f.component) {
-        setTitle(`${f.action.replace(/_/g, ' ')} (${f.component.toUpperCase()})`);
-        if (f.part_serial_or_model) setNewValue(f.part_serial_or_model);
-      }
-      const noteParts = [
-        f.service_date ? `Service date: ${f.service_date}` : '',
-        f.notes || '',
-      ].filter(Boolean);
-      if (noteParts.length > 0) setDescription(noteParts.join(' · '));
+      const ext = data.extracted;
+      const mappedEvent: LifecycleEventType = (
+        ['first_ownership_claim', 'repair', 'hardware_upgrade', 'component_replacement', 'refurbishment', 'recycling'].includes(
+          ext.lifecycle_event_type
+        )
+          ? ext.lifecycle_event_type
+          : 'repair'
+      ) as LifecycleEventType;
+
+      const matchedId = data.device_match?.matched_device_id || device.device_id;
+      setReceiptDraft({
+        receiptId: data.receipt_id || '',
+        fileType: data.file_type || 'file',
+        extractionSource: data.extraction_source || 'local',
+        missingFields: data.missing_fields || [],
+        deviceMatch: data.device_match || {
+          matched_device_id: matchedId,
+          match_confidence: 'low',
+          reason: 'Verify device selection.',
+        },
+        candidateDevices: data.candidate_devices || [],
+        selectedDeviceId: matchedId,
+        receiptType: ext.receipt_type || 'repair',
+        eventType: mappedEvent,
+        storeOrServiceCenter: ext.store_or_service_center || '',
+        serviceCenterAddress: ext.service_center_address || '',
+        serviceDate: ext.service_date || '',
+        brand: ext.brand || '',
+        model: ext.model || '',
+        serialNumber: ext.serial_number || '',
+        partChanged: Boolean(ext.part_changed),
+        component: ext.component || 'ram',
+        replacementDetails: ext.replacement_or_upgrade_details || '',
+        repairDescription: ext.repair_description || '',
+        amountPaid: ext.amount_paid || '',
+        warrantyInfo: ext.warranty_info || '',
+        confidence: Number(ext.confidence || 0),
+      });
 
       setFeedback({
         type: 'ok',
-        text: `Receipt fields pre-filled (confidence ${Math.round(f.confidence * 100)}%). Review all fields and confirm before saving.`,
+        text: 'Receipt extracted! Review and edit the fields below, then click Confirm to save the lifecycle event.',
       });
     } catch (err: unknown) {
       setFeedback({
@@ -152,6 +198,94 @@ export function LifecyclePanel({
       });
     } finally {
       setExtractingDoc(false);
+    }
+  };
+
+  const handleConfirmReceipt = async () => {
+    if (!receiptDraft) return;
+
+    setConfirmingReceipt(true);
+    setFeedback(null);
+    try {
+      const res = await fetch(`${AGENT_API_URL}/agents/receipt/confirm`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
+        },
+        body: JSON.stringify({
+          receipt_id: receiptDraft.receiptId,
+          device_id: receiptDraft.selectedDeviceId,
+          receipt_type: receiptDraft.receiptType,
+          event_type: receiptDraft.eventType,
+          store_or_service_center: receiptDraft.storeOrServiceCenter,
+          service_center_address: receiptDraft.serviceCenterAddress,
+          service_date: receiptDraft.serviceDate,
+          part_changed: receiptDraft.partChanged,
+          component: receiptDraft.partChanged ? receiptDraft.component : null,
+          new_value: receiptDraft.replacementDetails,
+          title: receiptDraft.replacementDetails || receiptDraft.repairDescription || `${receiptDraft.receiptType.replace(/_/g, ' ')}`,
+          description: receiptDraft.repairDescription,
+          amount_paid: receiptDraft.amountPaid,
+          warranty_info: receiptDraft.warrantyInfo,
+          run_verification: true,
+          run_fresh_scan: false,
+        }),
+        signal: AbortSignal.timeout(30000),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || !body.ok) {
+        throw new Error(body.error || 'Could not confirm receipt event.');
+      }
+
+      setReceiptDraft(null);
+      setFeedback({
+        type: 'ok',
+        text: body.verification?.notes
+          ? `Lifecycle event saved from receipt: ${body.verification.notes}`
+          : 'Lifecycle event confirmed and saved from receipt.',
+      });
+      await onRefresh();
+    } catch (err: unknown) {
+      setFeedback({
+        type: 'err',
+        text: getErrorMessage(err, 'Failed to confirm receipt event.'),
+      });
+    } finally {
+      setConfirmingReceipt(false);
+    }
+  };
+
+  const handleApplyReceiptToFormOnly = () => {
+    if (!receiptDraft) return;
+    setEventType(receiptDraft.eventType);
+    if (receiptDraft.storeOrServiceCenter) setCenterName(receiptDraft.storeOrServiceCenter);
+    if (receiptDraft.serviceCenterAddress) setCenterAddress(receiptDraft.serviceCenterAddress);
+    setPartChanged(receiptDraft.partChanged ? 'yes' : 'no');
+    if (receiptDraft.partChanged && receiptDraft.component) setComponent(receiptDraft.component);
+    setTitle(receiptDraft.replacementDetails || receiptDraft.repairDescription || '');
+    if (receiptDraft.replacementDetails) setNewValue(receiptDraft.replacementDetails);
+    const notes = [
+      receiptDraft.repairDescription,
+      receiptDraft.serviceDate ? `Date: ${receiptDraft.serviceDate}` : '',
+      receiptDraft.amountPaid ? `Amount: ${receiptDraft.amountPaid}` : '',
+      receiptDraft.warrantyInfo ? `Warranty: ${receiptDraft.warrantyInfo}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    if (notes) setDescription(notes);
+    setReceiptDraft(null);
+    setFeedback({ type: 'ok', text: 'Manual lifecycle form pre-filled from receipt. Review and submit below.' });
+  };
+
+  const handleCancelReceipt = async () => {
+    const id = receiptDraft?.receiptId;
+    setReceiptDraft(null);
+    if (id && accessToken) {
+      await fetch(`${AGENT_API_URL}/agents/receipt/${encodeURIComponent(id)}/cancel`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}` },
+      }).catch(() => null);
     }
   };
 
@@ -601,16 +735,16 @@ export function LifecyclePanel({
                 </p>
               )}
 
-              {nemotronEnabled && isServiceAction && allowedForSelectedType && (
-                <div className="claim-box" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+              {profile && (canSubmitServiceUpdate(role, isCurrentOwner) || canRecordRefurbishment(role) || canRecordRecycling(role)) && (
+                <div className="claim-box" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
                     <span className="text-muted-sm">
-                      Pre-fill from a service invoice, receipt, or part label photo (PNG/JPEG, max 5 MB).
+                      <strong>AI Receipt-to-Event:</strong> Upload a purchase receipt, repair bill, or upgrade invoice (PDF, JPG, PNG, max 8 MB).
                     </span>
                     <input
                       ref={receiptInputRef}
                       type="file"
-                      accept="image/png,image/jpeg"
+                      accept="application/pdf,image/png,image/jpeg,.pdf,.jpg,.jpeg,.png"
                       style={{ display: 'none' }}
                       onChange={handleReceiptUpload}
                     />
@@ -621,12 +755,233 @@ export function LifecyclePanel({
                       onClick={() => receiptInputRef.current?.click()}
                     >
                       <Upload size={13} />
-                      <span>{extractingDoc ? 'Reading Receipt…' : 'Upload receipt'}</span>
+                      <span>{extractingDoc ? 'Extracting Receipt…' : 'Upload Receipt (PDF / Image)'}</span>
                     </button>
                   </div>
-                  <span className="text-muted-sm" style={{ color: 'var(--warning)' }}>
-                    Do not upload images that show personal information.
-                  </span>
+
+                  {receiptDraft && (
+                    <div className="triage-result-box" style={{ marginTop: 4 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 13 }}>Review Extracted Receipt Details (Confirmation Required)</strong>
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge badge-info">
+                            Confidence: {Math.round(receiptDraft.confidence * 100)}%
+                          </span>
+                          <span className="badge badge-muted">
+                            {receiptDraft.fileType.toUpperCase()} · {receiptDraft.extractionSource}
+                          </span>
+                        </div>
+                      </div>
+
+                      {receiptDraft.missingFields.length > 0 && (
+                        <div className="alert-banner alert-err" style={{ padding: '8px 12px', fontSize: 12 }}>
+                          <AlertCircle size={14} />
+                          <span>
+                            Missing or uncertain fields: <strong>{receiptDraft.missingFields.join(', ')}</strong>. Please verify before confirming.
+                          </span>
+                        </div>
+                      )}
+
+                      <div className="text-muted-sm">
+                        <strong>Device Match ({receiptDraft.deviceMatch.match_confidence}):</strong> {receiptDraft.deviceMatch.reason}
+                      </div>
+
+                      {receiptDraft.candidateDevices.length > 0 && (
+                        <div className="form-field">
+                          <label>Target Registered Device *</label>
+                          <select
+                            value={receiptDraft.selectedDeviceId}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, selectedDeviceId: e.target.value })}
+                          >
+                            {receiptDraft.candidateDevices.map((d) => (
+                              <option key={d.device_id} value={d.device_id}>
+                                {d.brand || ''} {d.model_name || d.nickname} ({d.device_id})
+                                {d.serial_number ? ` · S/N ${d.serial_number}` : ''}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
+
+                      <div className="form-grid-3">
+                        <div className="form-field">
+                          <label>Receipt Type</label>
+                          <select
+                            value={receiptDraft.receiptType}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, receiptType: e.target.value })}
+                          >
+                            <option value="purchase">Purchase</option>
+                            <option value="repair">Repair</option>
+                            <option value="hardware_upgrade">Hardware Upgrade</option>
+                            <option value="component_replacement">Component Replacement</option>
+                            <option value="warranty_service">Warranty Service</option>
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label>Lifecycle Event Type</label>
+                          <select
+                            value={receiptDraft.eventType}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, eventType: e.target.value as LifecycleEventType })}
+                          >
+                            <option value="repair">Repair</option>
+                            <option value="hardware_upgrade">Hardware Upgrade</option>
+                            <option value="component_replacement">Component Replacement</option>
+                            <option value="first_ownership_claim">Purchase / Ownership Record</option>
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label>Service / Purchase Date</label>
+                          <input
+                            type="date"
+                            value={receiptDraft.serviceDate}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, serviceDate: e.target.value })}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-2">
+                        <div className="form-field">
+                          <label>Store / Service Center Name *</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.storeOrServiceCenter}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, storeOrServiceCenter: e.target.value })}
+                            placeholder="Store or Authorized Center"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label>Center Address (Optional)</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.serviceCenterAddress}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, serviceCenterAddress: e.target.value })}
+                            placeholder="Street / City"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-3">
+                        <div className="form-field">
+                          <label>Device Brand</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.brand}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, brand: e.target.value })}
+                            placeholder="Brand"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label>Device Model</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.model}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, model: e.target.value })}
+                            placeholder="Model"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label>Serial Number (if present)</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.serialNumber}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, serialNumber: e.target.value })}
+                            placeholder="Serial number"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-3">
+                        <div className="form-field">
+                          <label>Part Changed?</label>
+                          <select
+                            value={receiptDraft.partChanged ? 'yes' : 'no'}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, partChanged: e.target.value === 'yes' })}
+                          >
+                            <option value="yes">Yes</option>
+                            <option value="no">No</option>
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label>Component</label>
+                          <select
+                            disabled={!receiptDraft.partChanged}
+                            value={receiptDraft.component}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, component: e.target.value })}
+                          >
+                            <option value="ram">RAM</option>
+                            <option value="storage">Storage</option>
+                            <option value="battery">Battery</option>
+                            <option value="gpu">GPU</option>
+                            <option value="cpu">CPU</option>
+                            <option value="motherboard">Motherboard</option>
+                            <option value="bios">BIOS</option>
+                            <option value="display">Display</option>
+                            <option value="keyboard">Keyboard</option>
+                            <option value="cooling">Cooling</option>
+                            <option value="chassis">Chassis</option>
+                          </select>
+                        </div>
+                        <div className="form-field">
+                          <label>Amount Paid</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.amountPaid}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, amountPaid: e.target.value })}
+                            placeholder="e.g., ₹4,500"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-grid-2">
+                        <div className="form-field">
+                          <label>Replacement / Upgrade Details</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.replacementDetails}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, replacementDetails: e.target.value })}
+                            placeholder="e.g., 32 GB DDR5 RAM"
+                          />
+                        </div>
+                        <div className="form-field">
+                          <label>Warranty Info</label>
+                          <input
+                            type="text"
+                            value={receiptDraft.warrantyInfo}
+                            onChange={(e) => setReceiptDraft({ ...receiptDraft, warrantyInfo: e.target.value })}
+                            placeholder="e.g., 12 months warranty"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="form-field">
+                        <label>Repair / Invoice Description</label>
+                        <input
+                          type="text"
+                          value={receiptDraft.repairDescription}
+                          onChange={(e) => setReceiptDraft({ ...receiptDraft, repairDescription: e.target.value })}
+                          placeholder="Summary of work or purchase"
+                        />
+                      </div>
+
+                      <div className="form-actions">
+                        <button
+                          type="button"
+                          className="btn-primary-sm"
+                          disabled={confirmingReceipt}
+                          onClick={() => void handleConfirmReceipt()}
+                        >
+                          <CheckCircle2 size={13} />
+                          <span>{confirmingReceipt ? 'Saving Event…' : 'Confirm & Create Lifecycle Event'}</span>
+                        </button>
+                        <button type="button" className="btn-secondary" onClick={handleApplyReceiptToFormOnly}>
+                          Pre-fill Manual Form
+                        </button>
+                        <button type="button" className="btn-secondary" onClick={() => void handleCancelReceipt()}>
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
 

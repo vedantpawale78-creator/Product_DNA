@@ -16,7 +16,20 @@ export interface UserProfile {
   requested_role?: UserRole | null;
   role_status?: 'approved' | 'pending' | 'rejected' | string;
   organization?: string | null;
+  user_code?: string | null;
+  phone?: string | null;
+  locality?: string | null;
   created_at: string;
+}
+
+export interface DeviceOwnerInfo {
+  id: string;
+  email: string;
+  full_name?: string | null;
+  phone?: string | null;
+  locality?: string | null;
+  user_code?: string | null;
+  role?: string;
 }
 
 export interface Device {
@@ -488,12 +501,20 @@ export interface TamperEvent {
   detected_at: string;
   source: string;
   status: 'unverified' | 'verified_no_change' | 'verified_change' | string;
+  sensor_id?: string | null;
+  sensor_connection_status?: string | null;
+  processing_status?: string | null;
+  verification_outcome?: string | null;
+  is_simulated?: boolean;
   metadata: {
     note?: string;
     simulated?: boolean;
     changed_components?: string[];
     flag_count?: number;
     evaluated_at?: string;
+    sensor_id?: string;
+    processing_status?: string;
+    verification_outcome?: string;
   };
   created_at: string;
 }
@@ -599,4 +620,126 @@ export interface PublicPassport {
     flags: Flag[];
     created_at: string;
   }>;
+}
+
+export type AgentLanguage = 'en' | 'hi' | 'mr';
+
+export interface UserAgentPreferences {
+  preferred_language: AgentLanguage;
+  weekly_digest_enabled: boolean;
+  digest_in_app_enabled: boolean;
+  digest_email_enabled: boolean;
+}
+
+export interface NextBestActionResult {
+  ok: boolean;
+  device_id: string;
+  action_key: string;
+  priority: 'high' | 'medium' | 'low';
+  language: AgentLanguage;
+  recommended_action: string;
+  reason: string;
+  cta_label: string;
+  cta_target: 'verify_hardware' | 'lifecycle' | 'scans' | 'hardware' | 'overview' | 'none' | string;
+  source?: string;
+}
+
+export interface ReceiptExtractedData {
+  receipt_type: 'purchase' | 'repair' | 'hardware_upgrade' | 'component_replacement' | 'warranty_service' | string;
+  lifecycle_event_type: LifecycleEventType | string;
+  store_or_service_center: string;
+  service_center_address?: string;
+  service_date: string;
+  brand: string;
+  model: string;
+  serial_number: string;
+  component: string | null;
+  part_changed: boolean;
+  replacement_or_upgrade_details: string;
+  repair_description: string;
+  amount_paid: string;
+  warranty_info: string;
+  confidence: number;
+}
+
+export interface ReceiptExtractionResponse {
+  ok: boolean;
+  receipt_id: string;
+  file_type: 'pdf' | 'jpg' | 'png' | string;
+  extraction_source?: string;
+  extracted: ReceiptExtractedData;
+  missing_fields: string[];
+  device_match: {
+    matched_device_id: string | null;
+    match_confidence: 'high' | 'medium' | 'low' | 'none';
+    reason: string;
+  };
+  candidate_devices: Array<{
+    device_id: string;
+    brand?: string | null;
+    model_name?: string | null;
+    nickname?: string | null;
+    serial_number?: string | null;
+  }>;
+}
+
+export interface WeeklyDigestRecord {
+  id: string;
+  user_id: string;
+  device_id: string;
+  period_key: string;
+  language: AgentLanguage;
+  title: string;
+  bullets: string[];
+  recommended_action: string;
+  has_meaningful_changes: boolean;
+  in_app_status: 'unread' | 'read' | 'skipped' | string;
+  email_status: 'sent' | 'failed' | 'skipped' | 'not_configured' | string;
+  created_at: string;
+  read_at?: string | null;
+}
+
+export interface SerialPortInfo {
+  port: string;
+  description: string;
+  hwid: string;
+  likely_esp: boolean;
+}
+
+export interface TamperSensorAlert {
+  event_id: string;
+  device_id: string;
+  sensor_id: string;
+  event_type: string;
+  detected_at: string;
+  is_simulated: boolean;
+  verification_outcome: string;
+  processing_status: string;
+  scan_id?: string | null;
+  changed_components: string[];
+}
+
+export interface TamperSensorStatus {
+  ok: boolean;
+  pyserial_available?: boolean;
+  configured: boolean;
+  sensor_id?: string | null;
+  device_id?: string | null;
+  owner_id?: string | null;
+  port_name?: string | null;
+  active_port?: string | null;
+  baud_rate?: number;
+  polarity_verified?: boolean;
+  inverted_polarity?: boolean;
+  connection_status: 'connected' | 'disconnected' | 'reconnecting' | 'error' | 'not_configured' | string;
+  enclosure_state: 'closed' | 'tampered' | 'unknown' | string;
+  demo_active?: boolean;
+  last_message?: string | null;
+  last_seen_at?: string | null;
+  last_event_at?: string | null;
+  last_error?: string | null;
+  verification_in_progress?: boolean;
+  latest_alert?: TamperSensorAlert | null;
+  retry_queue_count?: number;
+  note?: string;
 }

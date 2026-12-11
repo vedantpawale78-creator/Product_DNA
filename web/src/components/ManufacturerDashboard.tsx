@@ -15,6 +15,7 @@ import {
 import { supabase, AGENT_API_URL, verificationStatusMeta, getErrorMessage } from '../lib/supabase';
 import type {
   Device,
+  DeviceOwnerInfo,
   HardwareSnapshot,
   RegistrationRequest,
   Scan,
@@ -26,6 +27,7 @@ import { QrCodeCard } from './QrCodeCard';
 interface Props {
   profile: UserProfile;
   devices: Device[];
+  ownersById?: Record<string, DeviceOwnerInfo>;
   requests: RegistrationRequest[];
   accessToken?: string | null;
   nemotronEnabled?: boolean;
@@ -37,6 +39,7 @@ interface Props {
 export function ManufacturerDashboard({
   profile,
   devices,
+  ownersById = {},
   requests,
   accessToken = null,
   nemotronEnabled = false,
@@ -44,6 +47,8 @@ export function ManufacturerDashboard({
   onSelectDevice,
   onOpenPublicPassport,
 }: Props) {
+  const [deviceSearch, setDeviceSearch] = useState('');
+  const [ownershipFilter, setOwnershipFilter] = useState<'all' | 'claimed' | 'unclaimed'>('all');
   const [manufacturerName, setManufacturerName] = useState(profile.organization || '');
   const [brand, setBrand] = useState('');
   const [modelName, setModelName] = useState('');
@@ -407,42 +412,124 @@ export function ManufacturerDashboard({
         <div className="card">
           <div className="section-header">
             <span className="section-icon"><Factory size={16} /></span>
-            <span>Registered Products ({devices.length})</span>
+            <span>All Registered Devices ({devices.length})</span>
           </div>
           {devices.length === 0 ? (
             <p className="text-muted-sm">No devices registered yet.</p>
           ) : (
-            <div className="timeline-list">
-              {devices.map((d) => {
-                const vMeta = verificationStatusMeta(d.verification_status);
-                return (
-                  <div key={d.device_id} className="timeline-item">
-                    <div className="timeline-top">
-                      <strong>{d.brand || d.manufacturer_name} {d.model_name || d.nickname}</strong>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <span className={`badge badge-${vMeta.badgeType}`}>{vMeta.label}</span>
-                        <span className={`badge ${d.owner_id ? 'badge-info' : 'badge-muted'}`}>
-                          {d.owner_id ? 'Claimed' : 'Unclaimed'}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="timeline-meta">
-                      <span className="mono-val">{d.device_id}</span>
-                      {d.serial_number && <span>· S/N: {d.serial_number}</span>}
-                      {d.manufacturing_date && <span>· Mfg: {d.manufacturing_date}</span>}
-                    </div>
-                    <div className="form-actions" style={{ marginTop: 8 }}>
-                      <button type="button" className="btn-secondary" onClick={() => onSelectDevice(d.device_id)}>
-                        Inspect Dashboard
-                      </button>
-                      <button type="button" className="btn-secondary" onClick={() => onOpenPublicPassport(d.device_id)}>
-                        <ExternalLink size={12} /> Public QR Passport
-                      </button>
-                    </div>
+            (() => {
+              const q = deviceSearch.trim().toLowerCase();
+              const claimedCount = devices.filter((d) => Boolean(d.owner_id)).length;
+              const unclaimedCount = devices.length - claimedCount;
+              const filteredDevices = devices.filter((d) => {
+                if (ownershipFilter === 'claimed' && !d.owner_id) return false;
+                if (ownershipFilter === 'unclaimed' && d.owner_id) return false;
+                if (!q) return true;
+                const owner = d.owner_id ? ownersById[d.owner_id] : undefined;
+                const haystack = [
+                  d.device_id,
+                  d.serial_number,
+                  d.manufacturer_name,
+                  d.brand,
+                  d.model_name,
+                  d.nickname,
+                  owner?.full_name,
+                  owner?.email,
+                  owner?.phone,
+                  owner?.locality,
+                  owner?.user_code,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+                  .toLowerCase();
+                return haystack.includes(q);
+              });
+
+              return (
+                <div className="form-stack">
+                  <div className="welcome-search-row" style={{ marginTop: 0 }}>
+                    <input
+                      type="text"
+                      className="welcome-input"
+                      placeholder="Filter by Device ID, Serial, Model, or Owner Name / Email / Locality…"
+                      value={deviceSearch}
+                      onChange={(e) => setDeviceSearch(e.target.value)}
+                    />
                   </div>
-                );
-              })}
-            </div>
+                  <div className="auth-tabs" style={{ marginBottom: 4 }}>
+                    <button
+                      type="button"
+                      className={`btn-secondary ${ownershipFilter === 'all' ? 'tab-active' : ''}`}
+                      onClick={() => setOwnershipFilter('all')}
+                    >
+                      All ({devices.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-secondary ${ownershipFilter === 'claimed' ? 'tab-active' : ''}`}
+                      onClick={() => setOwnershipFilter('claimed')}
+                    >
+                      Claimed ({claimedCount})
+                    </button>
+                    <button
+                      type="button"
+                      className={`btn-secondary ${ownershipFilter === 'unclaimed' ? 'tab-active' : ''}`}
+                      onClick={() => setOwnershipFilter('unclaimed')}
+                    >
+                      Unclaimed ({unclaimedCount})
+                    </button>
+                  </div>
+
+                  {filteredDevices.length === 0 ? (
+                    <p className="text-muted-sm">No devices match your filter.</p>
+                  ) : (
+                    <div className="timeline-list">
+                      {filteredDevices.map((d) => {
+                        const vMeta = verificationStatusMeta(d.verification_status);
+                        const owner = d.owner_id ? ownersById[d.owner_id] : undefined;
+                        return (
+                          <div key={d.device_id} className="timeline-item">
+                            <div className="timeline-top">
+                              <strong>{d.brand || d.manufacturer_name} {d.model_name || d.nickname}</strong>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <span className={`badge badge-${vMeta.badgeType}`}>{vMeta.label}</span>
+                                <span className={`badge ${d.owner_id ? 'badge-info' : 'badge-muted'}`}>
+                                  {d.owner_id ? 'Claimed' : 'Unclaimed'}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="timeline-meta">
+                              <span className="mono-val">{d.device_id}</span>
+                              {d.serial_number && <span>· S/N: {d.serial_number}</span>}
+                              {d.manufacturing_date && <span>· Mfg: {d.manufacturing_date}</span>}
+                            </div>
+                            {owner && (
+                              <div className="timeline-meta" style={{ marginTop: 4 }}>
+                                <span>
+                                  Owner: <strong>{owner.full_name || owner.email}</strong>
+                                  {owner.user_code ? ` (${owner.user_code})` : ''}
+                                  {owner.email ? ` · ${owner.email}` : ''}
+                                  {owner.phone ? ` · ${owner.phone}` : ''}
+                                  {owner.locality ? ` · ${owner.locality}` : ''}
+                                </span>
+                              </div>
+                            )}
+                            <div className="form-actions" style={{ marginTop: 8 }}>
+                              <button type="button" className="btn-secondary" onClick={() => onSelectDevice(d.device_id)}>
+                                Inspect Dashboard
+                              </button>
+                              <button type="button" className="btn-secondary" onClick={() => onOpenPublicPassport(d.device_id)}>
+                                <ExternalLink size={12} /> Public QR Passport
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()
           )}
         </div>
 

@@ -16,6 +16,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -98,6 +99,8 @@ def _as_list(val: Any) -> list:
 
 _WIN_CACHE: dict[str, Any] | None = None
 _WIN_CACHE_TIME: float = 0.0
+_WIN_FAIL_TIME: float = 0.0
+_WIN_CACHE_LOCK = threading.Lock()
 
 
 def _get_windows_batch_data(max_age_sec: float = 15.0, force_refresh: bool = False) -> dict[str, Any]:
@@ -105,39 +108,44 @@ def _get_windows_batch_data(max_age_sec: float = 15.0, force_refresh: bool = Fal
     Run collect_hardware.ps1 to gather Windows hardware data in a single PowerShell call.
     Caches output briefly during a single snapshot collection pass.
     """
-    global _WIN_CACHE, _WIN_CACHE_TIME
-    now = time.time()
-    if not force_refresh and _WIN_CACHE is not None and (now - _WIN_CACHE_TIME) < max_age_sec:
-        return _WIN_CACHE
+    global _WIN_CACHE, _WIN_CACHE_TIME, _WIN_FAIL_TIME
+    with _WIN_CACHE_LOCK:
+        now = time.time()
+        if not force_refresh and _WIN_CACHE is not None and (now - _WIN_CACHE_TIME) < max_age_sec:
+            return _WIN_CACHE
+        if not force_refresh and _WIN_FAIL_TIME > 0.0 and (now - _WIN_FAIL_TIME) < 10.0:
+            return _WIN_CACHE or {}
 
-    if platform.system() != "Windows":
-        return {}
+        if platform.system() != "Windows":
+            return {}
 
-    script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "collect_hardware.ps1")
-    if not os.path.exists(script_path):
-        return {}
+        script_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "collect_hardware.ps1")
+        if not os.path.exists(script_path):
+            return {}
 
-    try:
-        r = subprocess.run(
-            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        stdout = (r.stdout or "").strip()
-        if r.returncode == 0 and stdout:
-            # Guard against stray non-JSON lines before the JSON object
-            json_start = stdout.find("{")
-            if json_start >= 0:
-                data = json.loads(stdout[json_start:])
-                if isinstance(data, dict):
-                    _WIN_CACHE = data
-                    _WIN_CACHE_TIME = time.time()
-                    return data
-    except Exception as e:
-        print(f"[hardware] PowerShell batch query warning: {e}", file=sys.stderr)
+        try:
+            r = subprocess.run(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script_path],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            stdout = (r.stdout or "").strip()
+            if r.returncode == 0 and stdout:
+                # Guard against stray non-JSON lines before the JSON object
+                json_start = stdout.find("{")
+                if json_start >= 0:
+                    data = json.loads(stdout[json_start:])
+                    if isinstance(data, dict):
+                        _WIN_CACHE = data
+                        _WIN_CACHE_TIME = time.time()
+                        _WIN_FAIL_TIME = 0.0
+                        return data
+        except Exception as e:
+            print(f"[hardware] PowerShell batch query warning: {e}", file=sys.stderr)
 
-    return {}
+        _WIN_FAIL_TIME = time.time()
+        return _WIN_CACHE or {}
 
 
 # ──────────────────────────────────────────────────────────────
@@ -990,9 +998,9 @@ def collect_expansion_and_ports() -> dict[str, Any]:
 # Full Snapshot
 # ──────────────────────────────────────────────────────────────
 
-def collect_snapshot() -> dict[str, Any]:
+def collect_snapshot(force_refresh: bool = True, max_age_sec: float = 15.0) -> dict[str, Any]:
     # Warm the batch cache once per snapshot call
-    _get_windows_batch_data(force_refresh=True)
+    _get_windows_batch_data(max_age_sec=max_age_sec, force_refresh=force_refresh)
 
     gpus = collect_gpus()
     network = collect_network()

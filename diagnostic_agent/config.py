@@ -37,6 +37,25 @@ API_SERVER_HOST: str = os.getenv("API_SERVER_HOST", "127.0.0.1")
 API_SERVER_PORT: int = int(os.getenv("API_SERVER_PORT", "8787"))
 
 # ──────────────────────────────────────────────────────────────
+# Weekly Digest Scheduler & Optional SMTP Email Notifications
+# ──────────────────────────────────────────────────────────────
+WEEKLY_DIGEST_ENABLED: bool = os.getenv("WEEKLY_DIGEST_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+WEEKLY_DIGEST_INTERVAL_HOURS: float = float(os.getenv("WEEKLY_DIGEST_INTERVAL_HOURS", "168"))
+WEEKLY_DIGEST_INITIAL_DELAY_SEC: float = float(os.getenv("WEEKLY_DIGEST_INITIAL_DELAY_SEC", "60"))
+SMTP_HOST: str = os.getenv("SMTP_HOST", "")
+SMTP_PORT: int = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USER: str = os.getenv("SMTP_USER", "")
+SMTP_PASSWORD: str = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM: str = os.getenv("SMTP_FROM", "")
+
+# ──────────────────────────────────────────────────────────────
+# ESP-12E Physical Tamper Sensor (USB Serial)
+# ──────────────────────────────────────────────────────────────
+TAMPER_SENSOR_PORT: str = os.getenv("TAMPER_SENSOR_PORT", "auto")
+TAMPER_SENSOR_BAUD: int = int(os.getenv("TAMPER_SENSOR_BAUD", "115200"))
+TAMPER_SENSOR_AUTOSTART: bool = os.getenv("TAMPER_SENSOR_AUTOSTART", "true").strip().lower() in ("1", "true", "yes", "on")
+
+# ──────────────────────────────────────────────────────────────
 # Trust-score penalty weights (tweak without touching logic)
 # ──────────────────────────────────────────────────────────────
 PENALTY_CPU_CHANGE         = 25

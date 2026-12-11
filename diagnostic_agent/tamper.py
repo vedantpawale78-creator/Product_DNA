@@ -26,17 +26,39 @@ def make_tamper_event(
     source: str = "manual_test",
     metadata: dict | None = None,
     status: str = "unverified",
+    sensor_id: str | None = None,
+    sensor_connection_status: str | None = None,
+    processing_status: str = "pending_verification",
+    verification_outcome: str | None = None,
+    is_simulated: bool = False,
+    external_event_key: str | None = None,
 ) -> dict[str, Any]:
     """
     Create a tamper-event dict ready for Supabase insertion.
     status: "unverified" | "verified_no_change" | "verified_change"
     """
+    meta = dict(metadata or {})
+    if is_simulated:
+        meta["simulated"] = True
+    if sensor_id:
+        meta["sensor_id"] = sensor_id
+    if processing_status:
+        meta["processing_status"] = processing_status
+    if verification_outcome:
+        meta["verification_outcome"] = verification_outcome
+
     return {
         "event_type": event_type,
         "source": source,
         "status": status,
         "detected_at": datetime.now(timezone.utc).isoformat(),
-        "metadata": metadata or {},
+        "metadata": meta,
+        "sensor_id": sensor_id,
+        "sensor_connection_status": sensor_connection_status,
+        "processing_status": processing_status,
+        "verification_outcome": verification_outcome,
+        "is_simulated": is_simulated,
+        "external_event_key": external_event_key,
     }
 
 
@@ -45,26 +67,39 @@ def make_tamper_event(
 # ──────────────────────────────────────────────────────────────
 
 def record_tamper_event(device_id: str, event: dict) -> dict | None:
-    """Persist a tamper event in Supabase. Return inserted row or None."""
+    """Persist a tamper event in Supabase (with pre-migration column fallback). Return inserted row or None."""
+    base_payload: dict[str, Any] = {
+        "device_id": device_id,
+        "event_type": event["event_type"],
+        "detected_at": event["detected_at"],
+        "source": event["source"],
+        "status": event.get("status", "unverified"),
+        "metadata": event.get("metadata", {}),
+    }
+    ext_payload = dict(base_payload)
+    for opt_key in (
+        "sensor_id",
+        "sensor_connection_status",
+        "processing_status",
+        "verification_outcome",
+        "is_simulated",
+        "external_event_key",
+    ):
+        if event.get(opt_key) is not None:
+            ext_payload[opt_key] = event[opt_key]
+
     try:
-        resp = (
-            get_client()
-            .table("tamper_events")
-            .insert({
-                "device_id": device_id,
-                "event_type": event["event_type"],
-                "detected_at": event["detected_at"],
-                "source": event["source"],
-                "status": event.get("status", "unverified"),
-                "metadata": event.get("metadata", {}),
-            })
-            .execute()
-        )
+        resp = get_client().table("tamper_events").insert(ext_payload).execute()
         rows = resp.data or []
         return rows[0] if rows else None
-    except Exception as e:
-        print(f"[tamper] Error recording tamper event: {e}")
-        return None
+    except Exception:
+        try:
+            resp = get_client().table("tamper_events").insert(base_payload).execute()
+            rows = resp.data or []
+            return rows[0] if rows else None
+        except Exception as e:
+            print(f"[tamper] Error recording tamper event: {e}")
+            return None
 
 
 def update_tamper_result(
@@ -74,15 +109,21 @@ def update_tamper_result(
     changed_components: list[str] | None = None,
     flags: list[dict] | None = None,
     existing_metadata: dict | None = None,
+    processing_status: str | None = None,
+    verification_outcome: str | None = None,
 ) -> None:
     """
     Update tamper event after hardware comparison completes.
-    Records changed components and linked scan_id cleanly.
+    Records changed components, verification outcome, and linked scan_id cleanly.
     """
     meta = dict(existing_metadata or {})
     meta["changed_components"] = changed_components or []
     meta["flag_count"] = len(flags or [])
     meta["evaluated_at"] = datetime.now(timezone.utc).isoformat()
+    if processing_status:
+        meta["processing_status"] = processing_status
+    if verification_outcome:
+        meta["verification_outcome"] = verification_outcome
 
     payload: dict[str, Any] = {
         "status": new_status,
@@ -90,18 +131,28 @@ def update_tamper_result(
     }
     if scan_id:
         payload["scan_id"] = scan_id
+    if processing_status:
+        payload["processing_status"] = processing_status
+    if verification_outcome:
+        payload["verification_outcome"] = verification_outcome
 
     try:
         get_client().table("tamper_events").update(payload).eq("id", event_id).execute()
     except Exception:
-        # Fallback if scan_id column is not yet added in an older schema
+        # Fallback if migration 008 / scan_id columns are not yet present in an older schema
+        fallback: dict[str, Any] = {"status": new_status, "metadata": meta}
+        if scan_id:
+            fallback["scan_id"] = scan_id
         try:
-            get_client().table("tamper_events").update({
-                "status": new_status,
-                "metadata": meta,
-            }).eq("id", event_id).execute()
-        except Exception as e2:
-            print(f"[tamper] Error updating tamper status: {e2}")
+            get_client().table("tamper_events").update(fallback).eq("id", event_id).execute()
+        except Exception:
+            try:
+                get_client().table("tamper_events").update({
+                    "status": new_status,
+                    "metadata": meta,
+                }).eq("id", event_id).execute()
+            except Exception as e2:
+                print(f"[tamper] Error updating tamper status: {e2}")
 
 
 def fetch_recent_tamper_events(device_id: str, limit: int = 10) -> list[dict]:

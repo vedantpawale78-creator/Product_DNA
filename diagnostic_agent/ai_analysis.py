@@ -331,7 +331,7 @@ def _try_cloud_llm(ctx: AnalysisContext, baseline_result: dict[str, Any]) -> dic
         if GEMINI_API_KEY:
             url = (
                 "https://generativelanguage.googleapis.com/v1beta/models/"
-                f"gemini-2.0-flash:generateContent?key={GEMINI_API_KEY}"
+                f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
             )
             r = requests.post(
                 url,

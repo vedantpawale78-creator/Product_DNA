@@ -70,16 +70,31 @@ $wifi_connected = @(try {
 
 # Currently connected Bluetooth devices only (DEVPKEY_Device_IsConnected == true on DEV_ entries)
 $bt_all = @(try {
-    Get-PnpDevice -Class Bluetooth | Select-Object FriendlyName,Status,InstanceId,Manufacturer
+    Get-CimInstance Win32_PnPEntity -Filter "PNPClass='Bluetooth'" -ErrorAction SilentlyContinue |
+        Select-Object @{Name='FriendlyName';Expression={$_.Name}},Status,@{Name='InstanceId';Expression={$_.DeviceID}},Manufacturer
 } catch { @() })
 
 $bt_connected = @(try {
     $seenBt = @{}
+    $btDevMap = @{}
     foreach ($dev in $bt_all) {
-        if ($dev.InstanceId -notmatch '^(BTHENUM\\DEV_|BTHLE\\DEV_)') { continue }
-        $isConn = ($dev | Get-PnpDeviceProperty -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15' -ErrorAction SilentlyContinue).Data
-        if ($isConn -eq $true) {
-            $btAddr = ($dev | Get-PnpDeviceProperty -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 1' -ErrorAction SilentlyContinue).Data
+        if ($dev.InstanceId -match '^(BTHENUM\\DEV_|BTHLE\\DEV_)') {
+            $btDevMap[$dev.InstanceId] = $dev
+        }
+    }
+    if ($btDevMap.Count -gt 0) {
+        $connProps = @(Get-PnpDeviceProperty -InstanceId @($btDevMap.Keys) -KeyName '{83DA6326-97A6-4088-9453-A1923F573B29} 15' -ErrorAction SilentlyContinue | Where-Object { $_.Data -eq $true })
+        $connIds = @($connProps | ForEach-Object { $_.InstanceId })
+        $addrById = @{}
+        if ($connIds.Count -gt 0) {
+            foreach ($ap in @(Get-PnpDeviceProperty -InstanceId $connIds -KeyName '{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 1' -ErrorAction SilentlyContinue)) {
+                $addrById[$ap.InstanceId] = $ap.Data
+            }
+        }
+        foreach ($cid in $connIds) {
+            $dev = $btDevMap[$cid]
+            if (-not $dev) { continue }
+            $btAddr = $addrById[$cid]
             $key = if ($btAddr) { [string]$btAddr } else { [string]$dev.FriendlyName }
             if (-not $seenBt.ContainsKey($key)) {
                 $seenBt[$key] = $true

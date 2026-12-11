@@ -1,17 +1,17 @@
 // src/components/ScansAndTamperPanel.tsx
-import { useState } from 'react';
 import {
   Activity,
   Zap,
-  ShieldAlert,
   CheckCircle2,
   AlertTriangle,
   Cpu,
 } from 'lucide-react';
-import { AGENT_API_URL, canRunScan } from '../lib/supabase';
+import { canRunScan } from '../lib/supabase';
 import type { Scan, TamperEvent, UserProfile } from '../types';
+import { PhysicalTamperSection } from './PhysicalTamperSection';
 
 interface Props {
+  deviceId: string;
   scans: Scan[];
   tamperEvents: TamperEvent[];
   profile: UserProfile | null;
@@ -19,9 +19,11 @@ interface Props {
   scanning: boolean;
   onTriggerScan: () => Promise<void>;
   onRefresh: () => Promise<void>;
+  onViewVerificationReport?: () => void;
 }
 
 export function ScansAndTamperPanel({
+  deviceId,
   scans,
   tamperEvents,
   profile,
@@ -29,140 +31,21 @@ export function ScansAndTamperPanel({
   scanning,
   onTriggerScan,
   onRefresh,
+  onViewVerificationReport,
 }: Props) {
-  const [simulating, setSimulating] = useState(false);
-  const [note, setNote] = useState('Enclosure opened (software test trigger)');
-  const [msg, setMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
-
   const allowActions = !profile || canRunScan(profile.role);
-
-  const handleSimulateTamper = async () => {
-    setSimulating(true);
-    setMsg(null);
-    try {
-      const res = await fetch(`${AGENT_API_URL}/tamper/simulate`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
-        },
-        body: JSON.stringify({ event_type: 'enclosure_opened', note }),
-        signal: AbortSignal.timeout(35000),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || 'Tamper simulation failed.');
-      }
-      const changed = data.changed_components?.length
-        ? `Changed components: ${data.changed_components.join(', ')}`
-        : 'No hardware changes vs baseline';
-      setMsg({
-        type: 'ok',
-        text: `Tamper workflow finished (${data.tamper_event?.status || 'recorded'}). ${changed}. Verification status: ${data.verification_status}.`,
-      });
-      await onRefresh();
-    } catch (err: unknown) {
-      setMsg({
-        type: 'err',
-        text:
-          err instanceof Error
-            ? `${err.message} (Make sure python api_server.py is running on port 8787.)`
-            : 'Tamper simulation failed.',
-      });
-    } finally {
-      setSimulating(false);
-    }
-  };
 
   return (
     <div className="dash">
-      {msg && (
-        <div className={`alert-banner ${msg.type === 'ok' ? 'alert-ok' : 'alert-err'}`}>
-          {msg.type === 'ok' ? <CheckCircle2 size={15} /> : <AlertTriangle size={15} />}
-          <span>{msg.text}</span>
-        </div>
-      )}
-
-      {/* Software Tamper Detection Panel */}
-      <div className="card card-full">
-        <div className="section-header">
-          <span className="section-icon"><ShieldAlert size={16} /></span>
-          <span>Software Tamper Detection & Sensor Readiness</span>
-          <div className="section-header-action">
-            <span className="badge badge-info">Physical Sensor Slot: Ready (Software Mode)</span>
-          </div>
-        </div>
-
-        <p className="text-muted-sm" style={{ marginBottom: 14 }}>
-          Simulating a tamper event records the timestamped event, executes a fresh hardware scan, compares every
-          component against the OEM baseline, saves changed components, and updates the device verification status.
-        </p>
-
-        <div className="tamper-controls">
-          <input
-            type="text"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-            placeholder="Simulation note..."
-            className="tamper-input"
-          />
-          <button
-            type="button"
-            className="btn-danger"
-            onClick={handleSimulateTamper}
-            disabled={simulating || !allowActions}
-          >
-            <ShieldAlert size={14} />
-            <span>{simulating ? 'Running Tamper Workflow…' : 'Simulate Tamper Event'}</span>
-          </button>
-        </div>
-
-        <div style={{ marginTop: 18 }}>
-          <div className="sub-section-label">Tamper Events Log ({tamperEvents.length})</div>
-          {tamperEvents.length === 0 ? (
-            <div className="all-clean-box small">
-              <CheckCircle2 size={16} style={{ color: 'var(--success)' }} />
-              <span>No tamper events recorded.</span>
-            </div>
-          ) : (
-            <div className="timeline-list">
-              {tamperEvents.map((t) => {
-                const changed = t.metadata?.changed_components || [];
-                return (
-                  <div key={t.id} className="timeline-item">
-                    <div className="timeline-top">
-                      <strong>{t.event_type.replace(/_/g, ' ')}</strong>
-                      <span
-                        className={`badge ${
-                          t.status === 'verified_no_change'
-                            ? 'badge-success'
-                            : t.status === 'verified_change'
-                              ? 'badge-danger'
-                              : 'badge-warning'
-                        }`}
-                      >
-                        {t.status.replace(/_/g, ' ')}
-                      </span>
-                    </div>
-                    <div className="timeline-meta">
-                      <span>Source: {t.source}</span>
-                      <span>· {new Date(t.detected_at).toLocaleString()}</span>
-                    </div>
-                    {t.metadata?.note && <p className="timeline-desc">{t.metadata.note}</p>}
-                    {changed.length > 0 && (
-                      <div style={{ marginTop: 6, display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                        {changed.map((c) => (
-                          <span key={c} className="badge badge-danger">{c}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      </div>
+      {/* Physical ESP-12E Tamper Sensor Section */}
+      <PhysicalTamperSection
+        deviceId={deviceId}
+        accessToken={accessToken}
+        tamperEvents={tamperEvents}
+        allowConfigure={allowActions}
+        onRefresh={onRefresh}
+        onViewVerificationReport={onViewVerificationReport}
+      />
 
       {/* Diagnostic Scan Log */}
       <div className="card card-full">

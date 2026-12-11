@@ -34,11 +34,21 @@ CREATE TABLE IF NOT EXISTS user_profiles (
     role_status    TEXT        NOT NULL DEFAULT 'approved'
                                CHECK (role_status IN ('approved', 'pending', 'rejected')),
     organization   TEXT,
+    user_code      TEXT,
+    phone          TEXT,
+    locality       TEXT,
     created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS requested_role TEXT;
 ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS role_status    TEXT NOT NULL DEFAULT 'approved';
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS user_code      TEXT;
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS phone          TEXT;
+ALTER TABLE user_profiles ADD COLUMN IF NOT EXISTS locality       TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_profiles_user_code
+    ON public.user_profiles (user_code)
+    WHERE user_code IS NOT NULL AND user_code <> '';
 
 UPDATE public.user_profiles SET role = 'manufacturer' WHERE role = 'admin';
 ALTER TABLE public.user_profiles DROP CONSTRAINT IF EXISTS user_profiles_role_check;
@@ -60,7 +70,7 @@ AS $$
     SELECT role FROM public.user_profiles WHERE id = auth.uid() LIMIT 1;
 $$;
 
--- Unified signup trigger: activates chosen stakeholder role directly for demo usability
+-- Unified signup trigger: activates owner / backend-provisioned roles and populates generated user_code
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -69,6 +79,7 @@ SET search_path = public
 AS $$
 DECLARE
     want_role TEXT;
+    gen_code  TEXT;
 BEGIN
     want_role := COALESCE(NEW.raw_user_meta_data->>'role', 'owner');
 
@@ -76,7 +87,12 @@ BEGIN
         want_role := 'owner';
     END IF;
 
-    INSERT INTO public.user_profiles (id, email, full_name, role, requested_role, role_status, organization)
+    gen_code := COALESCE(
+        NULLIF(NEW.raw_user_meta_data->>'user_code', ''),
+        'USR-' || UPPER(SUBSTRING(REPLACE(NEW.id::TEXT, '-', ''), 1, 8))
+    );
+
+    INSERT INTO public.user_profiles (id, email, full_name, role, requested_role, role_status, organization, user_code, phone, locality)
     VALUES (
         NEW.id,
         COALESCE(NEW.email, ''),
@@ -84,9 +100,16 @@ BEGIN
         want_role,
         NULL,
         'approved',
-        NULLIF(NEW.raw_user_meta_data->>'organization', '')
+        NULLIF(NEW.raw_user_meta_data->>'organization', ''),
+        gen_code,
+        NULLIF(NEW.raw_user_meta_data->>'phone', ''),
+        NULLIF(NEW.raw_user_meta_data->>'locality', '')
     )
-    ON CONFLICT (id) DO NOTHING;
+    ON CONFLICT (id) DO UPDATE SET
+        full_name = COALESCE(EXCLUDED.full_name, public.user_profiles.full_name),
+        user_code = COALESCE(public.user_profiles.user_code, EXCLUDED.user_code),
+        phone     = COALESCE(EXCLUDED.phone, public.user_profiles.phone),
+        locality  = COALESCE(EXCLUDED.locality, public.user_profiles.locality);
 
     RETURN NEW;
 END;
@@ -947,12 +970,12 @@ DROP POLICY IF EXISTS "profiles_select_own_or_admin" ON user_profiles;
 DROP POLICY IF EXISTS "profiles_select_own" ON user_profiles;
 CREATE POLICY "profiles_select_own" ON user_profiles
     FOR SELECT TO authenticated
-    USING (id = auth.uid());
+    USING (id = auth.uid() OR public.current_user_role() = 'manufacturer');
 
 DROP POLICY IF EXISTS "profiles_insert_own" ON user_profiles;
 CREATE POLICY "profiles_insert_own" ON user_profiles
     FOR INSERT TO authenticated
-    WITH CHECK (id = auth.uid() AND role IN ('manufacturer', 'owner', 'service_center', 'refurbisher', 'buyer', 'recycler'));
+    WITH CHECK (id = auth.uid() AND role IN ('owner', 'buyer'));
 
 DROP POLICY IF EXISTS "profiles_update_own_non_role" ON user_profiles;
 CREATE POLICY "profiles_update_own_non_role" ON user_profiles
@@ -960,12 +983,15 @@ CREATE POLICY "profiles_update_own_non_role" ON user_profiles
     USING (id = auth.uid())
     WITH CHECK (id = auth.uid() AND role = public.current_user_role());
 
--- device (any signed-in stakeholder, owner, or second-hand buyer can view overview & details;
--- write operations remain strictly role- and owner-restricted)
+-- device (manufacturers and service partners can inspect all registered devices;
+-- owners can only read their own device; write operations remain strictly role- and owner-restricted)
 DROP POLICY IF EXISTS "device_select_authenticated" ON device;
 CREATE POLICY "device_select_authenticated" ON device
     FOR SELECT TO authenticated
-    USING (true);
+    USING (
+        public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR owner_id = auth.uid()
+    );
 
 DROP POLICY IF EXISTS "device_insert_authorized" ON device;
 CREATE POLICY "device_insert_authorized" ON device
@@ -1027,7 +1053,14 @@ CREATE POLICY "reg_req_update_authorized" ON registration_requests
 DROP POLICY IF EXISTS "scans_select_authenticated" ON scans;
 CREATE POLICY "scans_select_authenticated" ON scans
     FOR SELECT TO authenticated
-    USING (true);
+    USING (
+        public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR EXISTS (
+            SELECT 1 FROM public.device d
+            WHERE d.device_id = scans.device_id
+              AND d.owner_id = auth.uid()
+        )
+    );
 
 DROP POLICY IF EXISTS "scans_insert_authorized" ON scans;
 CREATE POLICY "scans_insert_authorized" ON scans
@@ -1038,7 +1071,14 @@ CREATE POLICY "scans_insert_authorized" ON scans
 DROP POLICY IF EXISTS "trust_scores_select_authenticated" ON trust_scores;
 CREATE POLICY "trust_scores_select_authenticated" ON trust_scores
     FOR SELECT TO authenticated
-    USING (true);
+    USING (
+        public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR EXISTS (
+            SELECT 1 FROM public.device d
+            WHERE d.device_id = trust_scores.device_id
+              AND d.owner_id = auth.uid()
+        )
+    );
 
 DROP POLICY IF EXISTS "trust_scores_insert_authorized" ON trust_scores;
 CREATE POLICY "trust_scores_insert_authorized" ON trust_scores
@@ -1049,7 +1089,14 @@ CREATE POLICY "trust_scores_insert_authorized" ON trust_scores
 DROP POLICY IF EXISTS "tamper_events_select_authenticated" ON tamper_events;
 CREATE POLICY "tamper_events_select_authenticated" ON tamper_events
     FOR SELECT TO authenticated
-    USING (true);
+    USING (
+        public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR EXISTS (
+            SELECT 1 FROM public.device d
+            WHERE d.device_id = tamper_events.device_id
+              AND d.owner_id = auth.uid()
+        )
+    );
 
 DROP POLICY IF EXISTS "tamper_events_insert_authorized" ON tamper_events;
 CREATE POLICY "tamper_events_insert_authorized" ON tamper_events
@@ -1065,7 +1112,14 @@ CREATE POLICY "tamper_events_update_authorized" ON tamper_events
 DROP POLICY IF EXISTS "lifecycle_select_authenticated" ON lifecycle_events;
 CREATE POLICY "lifecycle_select_authenticated" ON lifecycle_events
     FOR SELECT TO authenticated
-    USING (true);
+    USING (
+        public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR EXISTS (
+            SELECT 1 FROM public.device d
+            WHERE d.device_id = lifecycle_events.device_id
+              AND d.owner_id = auth.uid()
+        )
+    );
 
 DROP POLICY IF EXISTS "lifecycle_insert_role_based" ON lifecycle_events;
 CREATE POLICY "lifecycle_insert_role_based" ON lifecycle_events
@@ -1118,3 +1172,213 @@ CREATE POLICY "lifecycle_update_verification" ON lifecycle_events
             )
         )
     );
+
+-- ============================================================
+-- 7. THREE AI AGENTS (NEXT-BEST-ACTION, RECEIPT-TO-EVENT, WEEKLY DIGEST)
+-- ============================================================
+ALTER TABLE public.user_profiles
+    ADD COLUMN IF NOT EXISTS preferred_language    TEXT    NOT NULL DEFAULT 'en'
+        CHECK (preferred_language IN ('en', 'hi', 'mr'));
+ALTER TABLE public.user_profiles
+    ADD COLUMN IF NOT EXISTS weekly_digest_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.user_profiles
+    ADD COLUMN IF NOT EXISTS digest_in_app_enabled BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE public.user_profiles
+    ADD COLUMN IF NOT EXISTS digest_email_enabled  BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE IF NOT EXISTS public.receipt_uploads (
+    id                           UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    device_id                    TEXT        REFERENCES public.device(device_id) ON DELETE SET NULL,
+    matched_device_id            TEXT        REFERENCES public.device(device_id) ON DELETE SET NULL,
+    uploaded_by                  UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    file_name                    TEXT        NOT NULL,
+    file_type                    TEXT        NOT NULL CHECK (file_type IN ('pdf', 'jpg', 'jpeg', 'png')),
+    file_size_bytes              INTEGER     NOT NULL CHECK (file_size_bytes > 0),
+    file_sha256                  TEXT        NOT NULL,
+    processing_status            TEXT        NOT NULL DEFAULT 'extracted'
+                                             CHECK (processing_status IN ('uploaded', 'extracted', 'confirmed', 'cancelled', 'failed')),
+    extracted_data               JSONB       NOT NULL DEFAULT '{}',
+    missing_fields               JSONB       NOT NULL DEFAULT '[]',
+    confidence                   NUMERIC(4,3),
+    confirmed_lifecycle_event_id UUID        REFERENCES public.lifecycle_events(id) ON DELETE SET NULL,
+    error_message                TEXT,
+    created_at                   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    confirmed_at                 TIMESTAMPTZ
+);
+
+CREATE INDEX IF NOT EXISTS idx_receipt_uploads_user   ON public.receipt_uploads (uploaded_by, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_receipt_uploads_device ON public.receipt_uploads (device_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.next_best_actions (
+    id                 UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    device_id          TEXT        NOT NULL REFERENCES public.device(device_id) ON DELETE CASCADE,
+    user_id            UUID        REFERENCES auth.users(id) ON DELETE CASCADE,
+    action_key         TEXT        NOT NULL,
+    priority           TEXT        NOT NULL CHECK (priority IN ('high', 'medium', 'low')),
+    language           TEXT        NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+    recommended_action TEXT        NOT NULL,
+    reason             TEXT        NOT NULL,
+    cta_label          TEXT        NOT NULL,
+    cta_target         TEXT        NOT NULL,
+    source             TEXT        NOT NULL DEFAULT 'local',
+    context_snapshot   JSONB       NOT NULL DEFAULT '{}',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_nba_device_created ON public.next_best_actions (device_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS public.weekly_digests (
+    id                     UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id                UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    device_id              TEXT        NOT NULL REFERENCES public.device(device_id) ON DELETE CASCADE,
+    period_key             TEXT        NOT NULL,
+    content_fingerprint    TEXT        NOT NULL,
+    language               TEXT        NOT NULL DEFAULT 'en' CHECK (language IN ('en', 'hi', 'mr')),
+    title                  TEXT        NOT NULL,
+    bullets                JSONB       NOT NULL DEFAULT '[]',
+    recommended_action     TEXT        NOT NULL,
+    has_meaningful_changes BOOLEAN     NOT NULL DEFAULT TRUE,
+    in_app_status          TEXT        NOT NULL DEFAULT 'unread'
+                                       CHECK (in_app_status IN ('unread', 'read', 'skipped')),
+    email_status           TEXT        NOT NULL DEFAULT 'skipped'
+                                       CHECK (email_status IN ('sent', 'failed', 'skipped', 'not_configured')),
+    email_error            TEXT,
+    source                 TEXT        NOT NULL DEFAULT 'local',
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    read_at                TIMESTAMPTZ,
+    UNIQUE (user_id, device_id, period_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_weekly_digests_user ON public.weekly_digests (user_id, created_at DESC);
+
+ALTER TABLE public.receipt_uploads   ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.next_best_actions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.weekly_digests    ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "receipt_uploads_select_own" ON public.receipt_uploads;
+CREATE POLICY "receipt_uploads_select_own" ON public.receipt_uploads
+    FOR SELECT TO authenticated
+    USING (uploaded_by = auth.uid());
+
+DROP POLICY IF EXISTS "receipt_uploads_insert_own" ON public.receipt_uploads;
+CREATE POLICY "receipt_uploads_insert_own" ON public.receipt_uploads
+    FOR INSERT TO authenticated
+    WITH CHECK (uploaded_by = auth.uid());
+
+DROP POLICY IF EXISTS "receipt_uploads_update_own" ON public.receipt_uploads;
+CREATE POLICY "receipt_uploads_update_own" ON public.receipt_uploads
+    FOR UPDATE TO authenticated
+    USING (uploaded_by = auth.uid())
+    WITH CHECK (uploaded_by = auth.uid());
+
+DROP POLICY IF EXISTS "nba_select_authorized" ON public.next_best_actions;
+CREATE POLICY "nba_select_authorized" ON public.next_best_actions
+    FOR SELECT TO authenticated
+    USING (
+        user_id = auth.uid()
+        OR public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+        OR EXISTS (
+            SELECT 1 FROM public.device d
+            WHERE d.device_id = next_best_actions.device_id
+              AND d.owner_id = auth.uid()
+        )
+    );
+
+DROP POLICY IF EXISTS "weekly_digests_select_own" ON public.weekly_digests;
+CREATE POLICY "weekly_digests_select_own" ON public.weekly_digests
+    FOR SELECT TO authenticated
+    USING (user_id = auth.uid());
+
+DROP POLICY IF EXISTS "weekly_digests_update_own" ON public.weekly_digests;
+CREATE POLICY "weekly_digests_update_own" ON public.weekly_digests
+    FOR UPDATE TO authenticated
+    USING (user_id = auth.uid())
+    WITH CHECK (user_id = auth.uid());
+
+GRANT SELECT, INSERT, UPDATE ON public.receipt_uploads   TO authenticated;
+GRANT SELECT                 ON public.next_best_actions TO authenticated;
+GRANT SELECT, UPDATE         ON public.weekly_digests    TO authenticated;
+
+GRANT ALL ON public.receipt_uploads   TO service_role;
+GRANT ALL ON public.next_best_actions TO service_role;
+GRANT ALL ON public.weekly_digests    TO service_role;
+
+-- ============================================================
+-- 8. ESP-12E PHYSICAL TAMPER SENSOR INTEGRATION
+-- ============================================================
+CREATE TABLE IF NOT EXISTS public.tamper_sensors (
+    id                UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    sensor_id         TEXT        NOT NULL UNIQUE,
+    device_id         TEXT        NOT NULL REFERENCES public.device(device_id) ON DELETE CASCADE,
+    owner_id          UUID        NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    port_name         TEXT        NOT NULL DEFAULT 'auto',
+    baud_rate         INTEGER     NOT NULL DEFAULT 115200,
+    connection_status TEXT        NOT NULL DEFAULT 'not_configured'
+                                  CHECK (connection_status IN ('connected', 'disconnected', 'reconnecting', 'error', 'not_configured')),
+    enclosure_state   TEXT        NOT NULL DEFAULT 'unknown'
+                                  CHECK (enclosure_state IN ('closed', 'tampered', 'unknown')),
+    polarity_verified BOOLEAN     NOT NULL DEFAULT FALSE,
+    last_seen_at      TIMESTAMPTZ,
+    last_event_at     TIMESTAMPTZ,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_tamper_sensors_device ON public.tamper_sensors (device_id);
+CREATE INDEX IF NOT EXISTS idx_tamper_sensors_owner  ON public.tamper_sensors (owner_id);
+
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS sensor_id                TEXT;
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS sensor_connection_status TEXT;
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS processing_status        TEXT NOT NULL DEFAULT 'completed';
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS verification_outcome     TEXT;
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS is_simulated             BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE public.tamper_events ADD COLUMN IF NOT EXISTS external_event_key       TEXT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_tamper_events_ext_key
+    ON public.tamper_events (external_event_key)
+    WHERE external_event_key IS NOT NULL AND external_event_key <> '';
+
+ALTER TABLE public.tamper_sensors ENABLE ROW LEVEL SECURITY;
+
+DROP POLICY IF EXISTS "tamper_sensors_select_authorized" ON public.tamper_sensors;
+CREATE POLICY "tamper_sensors_select_authorized" ON public.tamper_sensors
+    FOR SELECT TO authenticated
+    USING (
+        owner_id = auth.uid()
+        OR public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher', 'recycler')
+    );
+
+DROP POLICY IF EXISTS "tamper_sensors_insert_authorized" ON public.tamper_sensors;
+CREATE POLICY "tamper_sensors_insert_authorized" ON public.tamper_sensors
+    FOR INSERT TO authenticated
+    WITH CHECK (
+        owner_id = auth.uid()
+        AND (
+            public.current_user_role() IN ('manufacturer', 'service_center', 'refurbisher')
+            OR EXISTS (
+                SELECT 1 FROM public.device d
+                WHERE d.device_id = tamper_sensors.device_id
+                  AND d.owner_id = auth.uid()
+            )
+        )
+    );
+
+DROP POLICY IF EXISTS "tamper_sensors_update_authorized" ON public.tamper_sensors;
+CREATE POLICY "tamper_sensors_update_authorized" ON public.tamper_sensors
+    FOR UPDATE TO authenticated
+    USING (
+        owner_id = auth.uid()
+        OR public.current_user_role() IN ('manufacturer', 'service_center')
+    )
+    WITH CHECK (
+        owner_id = auth.uid()
+        OR public.current_user_role() IN ('manufacturer', 'service_center')
+    );
+
+DROP POLICY IF EXISTS "tamper_sensors_delete_own" ON public.tamper_sensors;
+CREATE POLICY "tamper_sensors_delete_own" ON public.tamper_sensors
+    FOR DELETE TO authenticated
+    USING (owner_id = auth.uid());
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.tamper_sensors TO authenticated;
+GRANT ALL ON public.tamper_sensors TO service_role;
