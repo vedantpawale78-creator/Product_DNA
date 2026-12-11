@@ -355,7 +355,7 @@ export default function App() {
         if (devErr) {
           throw new Error(devErr.message || 'Unable to query devices from Supabase.');
         }
-        list = (devRows || []) as Device[];
+        list = (devRows || []) as unknown as Device[];
       }
 
       setDevices(list);
