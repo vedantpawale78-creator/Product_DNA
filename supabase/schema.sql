@@ -265,6 +265,7 @@ CREATE TABLE IF NOT EXISTS trust_scores (
 
 ALTER TABLE trust_scores ADD COLUMN IF NOT EXISTS scan_id      UUID REFERENCES scans(id) ON DELETE SET NULL;
 ALTER TABLE trust_scores ADD COLUMN IF NOT EXISTS health_score INTEGER CHECK (health_score BETWEEN 0 AND 100);
+ALTER TABLE trust_scores ADD COLUMN IF NOT EXISTS analysis     JSONB NOT NULL DEFAULT '{}';
 
 CREATE INDEX IF NOT EXISTS idx_trust_scores_device_id  ON trust_scores (device_id);
 CREATE INDEX IF NOT EXISTS idx_trust_scores_created_at ON trust_scores (created_at DESC);
